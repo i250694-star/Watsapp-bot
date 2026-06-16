@@ -1,9 +1,12 @@
 require('dotenv').config();
-const { makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const { makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const P = require('pino');
 const Database = require('better-sqlite3');
 const Groq = require('groq-sdk');
+const fs = require('fs');
+const path = require('path');
+const { Readable } = require('stream');
 
 const db = new Database('messages.db');
 db.exec(`
@@ -54,42 +57,30 @@ function parseCount(str) {
   return n;
 }
 
-// parses time args like ["30min"], ["2hr"], ["23hr","30min","20sec"] etc
-// returns { ms, label } or { error }
 function parseTimeArgs(args) {
   if (!args||args.length===0) return { ms:86400*1000, label:'24 hours' };
-
   const unitMs = { sec:1000, min:60000, hr:3600000 };
   const seen = {};
   let totalMs = 0;
   let labelParts = [];
-
   for (let arg of args) {
     arg = arg.toLowerCase().trim();
-    // match pattern like 30min, 2hr, 20sec
     const match = arg.match(/^(\d+)(sec|min|hr)$/);
     if (!match) {
-      // check if it's just a number with no unit
-      if (arg.match(/^\d+$/)) return { error:'⚠️ Please include a time unit.\nExamples: 30sec, 10min, 2hr\nCombined: /stats 1hr 30min' };
-      // check if it's just letters
+      if (arg.match(/^\d+$/)) return { error:'⚠️ Please include a time unit.\nExamples: 30sec, 10min, 2hr' };
       if (arg.match(/^[a-zA-Z]+$/)) return { error:`⚠️ "${arg}" is not a valid time format.\nExamples: 30sec, 10min, 2hr` };
       return { error:`⚠️ "${arg}" is not a valid time format.\nExamples: 30sec, 10min, 2hr\nCombined: /stats 23hr 30min 20sec` };
     }
-
     const num = parseInt(match[1]);
     const unit = match[2];
-
     if (num<=0) return { error:`⚠️ Time value must be positive. Got "${arg}".` };
     if (seen[unit]) return { error:`⚠️ Duplicate time unit "${unit}". Each unit can only appear once.\nExample: /stats 1hr 30min 20sec` };
-
     seen[unit] = true;
     totalMs += num*unitMs[unit];
     labelParts.push(`${num}${unit}`);
   }
-
   if (totalMs<=0) return { error:'⚠️ Total time must be greater than zero.' };
-  if (totalMs>86400*1000) return { error:'⚠️ Time cannot exceed 24 hours.\nMaximum: /stats 24hr' };
-
+  if (totalMs>86400*1000) return { error:'⚠️ Time cannot exceed 24 hours.' };
   return { ms:totalMs, label:labelParts.join(' ') };
 }
 
@@ -116,6 +107,23 @@ STRICT RULES:
     model:'llama-3.3-70b-versatile',
   });
   return res.choices[0].message.content;
+}
+
+async function transcribeAudio(buffer,filename) {
+  // write buffer to temp file
+  const tmpPath = path.join('/tmp',filename);
+  fs.writeFileSync(tmpPath,buffer);
+  try {
+    const res = await groq.audio.transcriptions.create({
+      file: fs.createReadStream(tmpPath),
+      model:'whisper-large-v3-turbo',
+      response_format:'json',
+    });
+    return res.text||null;
+  } finally {
+    // cleanup temp file
+    try { fs.unlinkSync(tmpPath); } catch(e) {}
+  }
 }
 
 async function startBot() {
@@ -148,8 +156,6 @@ async function startBot() {
       if (!msg||!msg.message) return;
 
       const text = getText(msg);
-      if (!text||!text.trim()) return;
-
       const chat = msg.key.remoteJid;
       if (!chat) return;
 
@@ -158,11 +164,159 @@ async function startBot() {
       const senderName = getSenderName(msg,sock);
       const timestamp = Number(msg.messageTimestamp);
 
-      if (text.trim().startsWith('/')) {
+      if (text&&text.trim().startsWith('/')) {
         const parts = text.trim().split(/\s+/);
         const cmd = parts[0].toLowerCase();
         const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0]||null;
         const replyTo = msg.key.fromMe ? chat : (msg.key.participant||chat);
+
+        // /help
+        if (cmd==='/help') {
+          await sock.sendMessage(chat,{
+            text:`🤖 *Available Commands:*\n\n` +
+            `*/summarize* — summarize messages since your last summary\n` +
+            `*/summarize 20* — summarize last 20 messages\n` +
+            `*/summarize @person* — summarize that person's messages since your last summary\n` +
+            `*/summarize @person 20* — summarize that person's last 20 messages\n\n` +
+            `*/find @person 10* — show last 10 messages from that person\n` +
+            `*/find @person keyword* — find messages from that person containing a keyword\n\n` +
+            `*/stats* — message activity in last 24 hours\n` +
+            `*/stats 30min* — activity in last 30 minutes\n` +
+            `*/stats 1hr 30min* — activity in last 1hr 30min\n` +
+            `*/stats @person* — activity of a specific person\n\n` +
+            `*/voicenote* — reply to a voice note with this to get a summary\n\n` +
+            `*/english @person 5* — translate last 5 messages of that person to English\n\n` +
+            `*/ask question* — ask AI anything\n\n` +
+            `*/remind 10min do homework* — get a reminder after specified time\n` +
+            `*Time formats:* 30sec, 10min, 2hr, or combined: 1hr 30min 20sec`
+          });
+          return;
+        }
+
+        // /voicenote — must be a reply to a voice message
+        if (cmd==='/voicenote') {
+          if (!isGroup) {
+            await sock.sendMessage(chat,{ text:'⚠️ /voicenote only works in group chats.' });
+            return;
+          }
+          const quoted = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
+          if (!quoted) {
+            await sock.sendMessage(chat,{ text:'⚠️ Please reply to a voice note with /voicenote.\nHow: long press the voice note → Reply → type /voicenote' });
+            return;
+          }
+          const isAudio = quoted.audioMessage||quoted.pttMessage;
+          if (!isAudio) {
+            await sock.sendMessage(chat,{ text:'⚠️ The message you replied to is not a voice note. Please reply to a voice note.' });
+            return;
+          }
+
+          await sock.sendMessage(chat,{ text:'⏳ Transcribing voice note, please wait...' });
+
+          try {
+            const buf = await downloadMediaMessage(
+              { ...msg, message:{ audioMessage: quoted.audioMessage||quoted.pttMessage } },
+              'buffer',
+              {},
+              { logger:P({ level:'silent' }), reuploadRequest:sock.updateMediaMessage }
+            );
+
+            if (!buf||buf.length===0) {
+              await sock.sendMessage(chat,{ text:'⚠️ Could not download the voice note. Please try again.' });
+              return;
+            }
+
+            const transcript = await transcribeAudio(buf,'voicenote.ogg');
+            if (!transcript||!transcript.trim()) {
+              await sock.sendMessage(chat,{ text:'⚠️ Could not transcribe the voice note. It may be too short or silent.' });
+              return;
+            }
+
+            // summarize the transcript
+            const lineCount = transcript.split(' ').length;
+            const bulletCount = lineCount<50 ? 2 : lineCount<150 ? 3 : 5;
+            const summaryRes = await groq.chat.completions.create({
+              messages:[
+                {
+                  role:'system',
+                  content:`You are summarizing a voice note transcript. 
+RULES:
+- Write exactly ${bulletCount} bullet points starting with "• "
+- Cover all important points mentioned
+- Write in English even if transcript is in Urdu or Roman Urdu
+- Be concise, 3-5 lines total
+- Do not add anything not in the transcript`
+                },
+                { role:'user', content:`Voice note transcript:\n${transcript}` }
+              ],
+              model:'llama-3.3-70b-versatile',
+            });
+
+            const summary = summaryRes.choices[0].message.content;
+            await sock.sendMessage(chat,{ text:`🎙️ Voice note summary:\n\n${summary}` });
+
+          } catch(e) {
+            console.error('Voicenote error:',e);
+            await sock.sendMessage(chat,{ text:'⚠️ Failed to process voice note. Please try again.' });
+          }
+          return;
+        }
+
+        // /english
+        if (cmd==='/english') {
+          if (!isGroup) {
+            await sock.sendMessage(chat,{ text:'⚠️ /english only works in group chats.' });
+            return;
+          }
+          if (!mentionedJid) {
+            await sock.sendMessage(chat,{ text:'⚠️ Please mention a person.\nExample: /english @person 5' });
+            return;
+          }
+          const numArg = parts.find((p,i)=>i>0&&!p.startsWith('@')&&p.match(/^-?\d+$/));
+          if (!numArg) {
+            await sock.sendMessage(chat,{ text:'⚠️ Please specify how many messages.\nExample: /english @person 5' });
+            return;
+          }
+          const parsed = parseCount(numArg);
+          if (parsed==='negative') {
+            await sock.sendMessage(chat,{ text:'⚠️ Number must be positive.\nExample: /english @person 5' });
+            return;
+          }
+          if (parsed===null||parsed>50) {
+            await sock.sendMessage(chat,{ text:'⚠️ Number must be between 1 and 50.\nExample: /english @person 5' });
+            return;
+          }
+          const invalidArg = parts.find((p,i)=>i>0&&!p.startsWith('@')&&isNaN(parseInt(p)));
+          if (invalidArg) {
+            await sock.sendMessage(chat,{ text:`⚠️ Invalid argument "${invalidArg}".\nUsage: /english @person 5` });
+            return;
+          }
+          const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT ?')
+            .all(chat,mentionedJid,parsed);
+          if (!rows||rows.length===0) {
+            await sock.sendMessage(chat,{ text:'ℹ️ No messages found for that person.' });
+            return;
+          }
+          rows.reverse();
+          const personName = rows[0]?.sender_name||'that person';
+          const msgText = rows.map(r=>r.text).join('\n');
+          const res = await groq.chat.completions.create({
+            messages:[
+              {
+                role:'system',
+                content:`Translate the following messages to English. Each message is on a new line. Keep the same number of lines. Only translate, do not add any extra text or explanations.`
+              },
+              { role:'user', content:msgText }
+            ],
+            model:'llama-3.3-70b-versatile',
+          });
+          const translated = res.choices[0].message.content;
+          if (!translated||!translated.trim()) {
+            await sock.sendMessage(chat,{ text:'⚠️ Could not translate. Please try again.' });
+            return;
+          }
+          await sock.sendMessage(chat,{ text:`🌐 Last ${parsed} messages from ${personName} in English:\n\n${translated}` });
+          return;
+        }
 
         // /summarize
         if (cmd==='/summarize') {
@@ -184,17 +338,13 @@ async function startBot() {
             }
             count = Math.min(parsed,500);
           }
-
-          // check for invalid non-number non-mention args
           const invalidArg = parts.find((p,i)=>i>0&&!p.startsWith('@')&&isNaN(parseInt(p)));
           if (invalidArg) {
             await sock.sendMessage(replyTo,{ text:`⚠️ Invalid argument "${invalidArg}".\nUsage:\n/summarize\n/summarize 20\n/summarize @person\n/summarize @person 20` });
             return;
           }
-
           let rows = [];
           let header = '';
-
           if (mentionedJid) {
             if (count) {
               rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT ?')
@@ -226,7 +376,6 @@ async function startBot() {
               header = `📋 Summary of messages since your last summary:`;
             }
           }
-
           if (!rows||rows.length===0) {
             await sock.sendMessage(replyTo,{ text:'ℹ️ No new messages to summarize since your last summary.' });
             return;
@@ -310,21 +459,15 @@ async function startBot() {
             await sock.sendMessage(replyTo,{ text:'⚠️ /stats only works in group chats.' });
             return;
           }
-
-          // separate mention from time args
           const timeArgParts = parts.slice(1).filter(p=>!p.startsWith('@'));
           const parsed = parseTimeArgs(timeArgParts);
-
           if (parsed.error) {
             await sock.sendMessage(replyTo,{ text:parsed.error });
             return;
           }
-
           const since = Math.floor((Date.now()-parsed.ms)/1000);
           const label = parsed.label;
-
           if (mentionedJid) {
-            // /stats @person [time]
             const rows = db.prepare('SELECT sender_name,COUNT(*) as cnt FROM messages WHERE chat_id=? AND sender_id=? AND timestamp>? GROUP BY sender_id')
               .all(chat,mentionedJid,since);
             if (!rows||rows.length===0) {
@@ -334,7 +477,6 @@ async function startBot() {
             const r = rows[0];
             await sock.sendMessage(replyTo,{ text:`📊 ${r.sender_name}'s activity in the last ${label}:\n\n${r.cnt} messages sent` });
           } else {
-            // /stats [time] — all members
             const rows = db.prepare('SELECT sender_name,COUNT(*) as cnt FROM messages WHERE chat_id=? AND timestamp>? GROUP BY sender_id ORDER BY cnt DESC')
               .all(chat,since);
             if (!rows||rows.length===0) {
@@ -423,12 +565,15 @@ async function startBot() {
         }
 
         // unknown command
-        await sock.sendMessage(replyTo,{ text:`⚠️ Unknown command "${cmd}".\n\nAvailable commands:\n/summarize [number] [@person]\n/find @person <number or keyword>\n/stats [@person] [time e.g. 30min, 1hr, 23hr 30min]\n/ask <question>\n/remind <time> <message>` });
+        await sock.sendMessage(chat,{ text:`⚠️ Unknown command "${cmd}".\n\nType /help to see all available commands.` });
         return;
       }
 
-      insertMsg.run(chat,senderId,senderName,text,timestamp);
-      console.log(`[${chat}] ${senderName}: ${text}`);
+      // store message if it has text
+      if (text&&text.trim()) {
+        insertMsg.run(chat,senderId,senderName,text,timestamp);
+        console.log(`[${chat}] ${senderName}: ${text}`);
+      }
 
     } catch(err) {
       console.error('Error handling message:',err);
