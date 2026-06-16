@@ -34,15 +34,8 @@ const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
 // ─── JID helpers ─────────────────────────────────────────────────────────────
 
-// Builds up as messages arrive so @lid JIDs can be resolved to real JIDs
 const lidToJid = new Map();
 
-/**
- * Normalize a JID:
- * - strips device suffix  "923xx:4@s.whatsapp.net" → "923xx@s.whatsapp.net"
- * - leaves groups alone   "120363x@g.us"
- * - resolves @lid via map if possible, otherwise returns null
- */
 function normalizeJid(jid) {
   if (!jid) return null;
   if (jid.endsWith('@g.us')) return jid;
@@ -52,26 +45,19 @@ function normalizeJid(jid) {
   return jid.replace(/:\d+@/, '@');
 }
 
-/**
- * Resolve the chat JID we should send to.
- * Falls back through multiple sources so nothing is missed.
- */
 function resolveChatJid(msg, sock) {
   const raw = msg.key.remoteJid;
   if (!raw) return null;
-  if (raw.endsWith('@g.us')) return raw;       // group — always fine
+  if (raw.endsWith('@g.us')) return raw;
   const resolved = normalizeJid(raw);
   if (resolved) return resolved;
   if (sock.contacts && sock.contacts[raw]) {
     const c = sock.contacts[raw];
     if (c.id && !c.id.endsWith('@lid')) return normalizeJid(c.id);
   }
-  return raw; // last resort
+  return raw;
 }
 
-/**
- * Call on every incoming message to build the lid→jid map over time.
- */
 function trackLid(msg) {
   const raw = msg.key.remoteJid;
   const lid = raw?.endsWith('@lid') ? raw : null;
@@ -213,12 +199,9 @@ async function startBot() {
       const msg = m.messages[0];
       if (!msg || !msg.message) return;
 
-      // Track lid→jid mapping from every message
       trackLid(msg);
 
       const text = getText(msg);
-
-      // Resolve the actual chat JID (handles @lid, device suffixes etc.)
       const chat = resolveChatJid(msg, sock);
       if (!chat) return;
 
@@ -228,11 +211,19 @@ async function startBot() {
       const timestamp = Number(msg.messageTimestamp);
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
 
-      // replyTo: in groups → sender's personal JID (DM); in DMs → chat itself
-      // This matches original behavior exactly
+      // DEBUG — remove once DM issue is confirmed fixed
+      console.log('--- incoming ---');
+      console.log('remoteJid:', msg.key.remoteJid);
+      console.log('participant raw:', msg.key.participant);
+      console.log('chat resolved:', chat);
+      console.log('isGroup:', isGroup);
+
       const replyTo = isGroup
         ? (msg.key.fromMe ? chat : normalizeJid(msg.key.participant) || chat)
         : chat;
+
+      console.log('replyTo:', replyTo);
+      console.log('----------------');
 
       if (text && text.trim().startsWith('/')) {
         const parts = text.trim().split(/\s+/);
