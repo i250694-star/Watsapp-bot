@@ -1,0 +1,4 @@
+.env
+auth_info/
+messages.db
+node_modules/
