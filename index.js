@@ -32,73 +32,61 @@ const insertMsg = db.prepare(`
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-// ─── JID helpers ────────────────────────────────────────────────────────────
+// ─── JID helpers ─────────────────────────────────────────────────────────────
 
-// lidToJid map: populated as we see messages so @lid can be resolved later
+// Builds up as messages arrive so @lid JIDs can be resolved to real JIDs
 const lidToJid = new Map();
 
 /**
  * Normalize a JID:
- *  - strips device suffix  "923xx:4@s.whatsapp.net" → "923xx@s.whatsapp.net"
- *  - leaves groups alone   "120363x@g.us"
- *  - resolves @lid via map if possible, otherwise returns null
+ * - strips device suffix  "923xx:4@s.whatsapp.net" → "923xx@s.whatsapp.net"
+ * - leaves groups alone   "120363x@g.us"
+ * - resolves @lid via map if possible, otherwise returns null
  */
 function normalizeJid(jid) {
   if (!jid) return null;
-  if (jid.endsWith('@g.us')) return jid;                    // group — fine as-is
+  if (jid.endsWith('@g.us')) return jid;
   if (jid.endsWith('@lid')) {
-    return lidToJid.get(jid) || null;                       // resolve or give up
+    return lidToJid.get(jid) || null;
   }
-  return jid.replace(/:\d+@/, '@');                         // strip device suffix
+  return jid.replace(/:\d+@/, '@');
 }
 
 /**
- * Given a raw message, return the best JID we can actually send to.
- * Falls back through several sources so nothing is missed.
+ * Resolve the chat JID we should send to.
+ * Falls back through multiple sources so nothing is missed.
  */
-function resolveReplyJid(msg, sock) {
+function resolveChatJid(msg, sock) {
   const raw = msg.key.remoteJid;
-
-  // Group — always use raw chat JID
-  if (raw && raw.endsWith('@g.us')) return raw;
-
-  // Try to resolve through our lid map first
+  if (!raw) return null;
+  if (raw.endsWith('@g.us')) return raw;       // group — always fine
   const resolved = normalizeJid(raw);
   if (resolved) return resolved;
-
-  // Last resort: try sock.contacts if available
-  if (raw && sock.contacts && sock.contacts[raw]) {
+  if (sock.contacts && sock.contacts[raw]) {
     const c = sock.contacts[raw];
     if (c.id && !c.id.endsWith('@lid')) return normalizeJid(c.id);
   }
-
-  // If all else fails return raw and let Baileys try
-  return raw;
+  return raw; // last resort
 }
 
 /**
- * Call this for EVERY incoming message so we build up the lid→jid map
- * from messages that carry both pieces of info.
+ * Call on every incoming message to build the lid→jid map over time.
  */
 function trackLid(msg) {
-  // Some messages carry verifiedBizAccount or lid in different spots
-  const lid = msg.key?.remoteJid?.endsWith('@lid') ? msg.key.remoteJid : null;
+  const raw = msg.key.remoteJid;
+  const lid = raw?.endsWith('@lid') ? raw : null;
   const participant = msg.key?.participant;
-
-  // If the chat itself is @lid but participant has a real JID
   if (lid && participant && !participant.endsWith('@lid')) {
     lidToJid.set(lid, normalizeJid(participant));
     return;
   }
-
-  // Baileys sometimes puts the real number in pushName context
   const ctxJid = msg.message?.extendedTextMessage?.contextInfo?.participant;
   if (lid && ctxJid && !ctxJid.endsWith('@lid')) {
     lidToJid.set(lid, normalizeJid(ctxJid));
   }
 }
 
-// ─── Other helpers ───────────────────────────────────────────────────────────
+// ─── Other helpers ────────────────────────────────────────────────────────────
 
 function getText(msg) {
   const m = msg.message;
@@ -191,7 +179,7 @@ async function transcribeAudio(buffer, filename) {
   }
 }
 
-// ─── Bot ─────────────────────────────────────────────────────────────────────
+// ─── Bot ──────────────────────────────────────────────────────────────────────
 
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState('auth_info');
@@ -229,36 +217,28 @@ async function startBot() {
       trackLid(msg);
 
       const text = getText(msg);
-      const rawChat = msg.key.remoteJid;
-      if (!rawChat) return;
 
-      // Resolve the chat JID — this is what we send replies to
-      const chat = resolveReplyJid(msg, sock);
-      if (!chat) {
-        console.log('Could not resolve JID for:', rawChat, '— skipping');
-        return;
-      }
+      // Resolve the actual chat JID (handles @lid, device suffixes etc.)
+      const chat = resolveChatJid(msg, sock);
+      if (!chat) return;
 
       const isGroup = chat.endsWith('@g.us');
       const senderId = getSenderId(msg);
       const senderName = getSenderName(msg, sock);
       const timestamp = Number(msg.messageTimestamp);
+      const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
 
-      // Log with resolved JID so we can see what's happening
-      if (rawChat !== chat) {
-        console.log(`Resolved JID: ${rawChat} → ${chat}`);
-      }
-
+      // replyTo: in groups → sender's personal JID (DM); in DMs → chat itself
+      // This matches original behavior exactly
       const replyTo = isGroup
-        ? chat
-        : chat; // in DM always reply to chat (already resolved above)
+        ? (msg.key.fromMe ? chat : normalizeJid(msg.key.participant) || chat)
+        : chat;
 
       if (text && text.trim().startsWith('/')) {
         const parts = text.trim().split(/\s+/);
         const cmd = parts[0].toLowerCase();
-        const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
 
-        // /help
+        // /help — replies in group (chat)
         if (cmd === '/help') {
           await sock.sendMessage(chat, {
             text: `🤖 *Available Commands:*\n\n` +
@@ -281,7 +261,7 @@ async function startBot() {
           return;
         }
 
-        // /voicenote
+        // /voicenote — replies in group (chat)
         if (cmd === '/voicenote') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /voicenote only works in group chats.' });
@@ -341,7 +321,7 @@ RULES:
           return;
         }
 
-        // /english
+        // /english — replies in group (chat)
         if (cmd === '/english') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /english only works in group chats.' });
@@ -398,7 +378,7 @@ RULES:
           return;
         }
 
-        // /summarize
+        // /summarize — replies in DM (replyTo)
         if (cmd === '/summarize') {
           if (!isGroup) {
             await sock.sendMessage(replyTo, { text: '⚠️ /summarize only works in group chats.' });
@@ -474,7 +454,7 @@ RULES:
           return;
         }
 
-        // /find
+        // /find — replies in DM (replyTo)
         if (cmd === '/find') {
           if (!isGroup) {
             await sock.sendMessage(replyTo, { text: '⚠️ /find only works in group chats.' });
@@ -533,7 +513,7 @@ RULES:
           return;
         }
 
-        // /stats
+        // /stats — replies in DM (replyTo)
         if (cmd === '/stats') {
           if (!isGroup) {
             await sock.sendMessage(replyTo, { text: '⚠️ /stats only works in group chats.' });
@@ -569,7 +549,7 @@ RULES:
           return;
         }
 
-        // /ask
+        // /ask — replies in DM (replyTo)
         if (cmd === '/ask') {
           const question = parts.slice(1).join(' ').trim();
           if (!question) {
@@ -600,7 +580,7 @@ RULES:
           return;
         }
 
-        // /remind
+        // /remind — replies in DM (replyTo)
         if (cmd === '/remind') {
           const timeArg = parts[1];
           const reminderText = parts.slice(2).join(' ').trim();
@@ -644,7 +624,7 @@ RULES:
           return;
         }
 
-        // unknown command
+        // unknown command — replies in group (chat)
         await sock.sendMessage(chat, { text: `⚠️ Unknown command "${cmd}".\n\nType /help to see all available commands.` });
         return;
       }
