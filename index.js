@@ -331,7 +331,7 @@ RULES:
                 },
                 { role: 'user', content: `Voice note transcript:\n${transcript}` }
               ],
-              model: 'llama3-8b-8192', // FIX
+              model: 'llama-3.3-70b-versatile', // FIX
             });
             const summary = summaryRes.choices[0].message.content;
             await sock.sendMessage(chat, { text: `🎙️ Voice note summary:\n\n${summary}` });
@@ -385,7 +385,7 @@ RULES:
               { role: 'system', content: 'Translate the following messages to English. Each message is on a new line. Keep the same number of lines. Only translate, do not add any extra text or explanations.' },
               { role: 'user', content: msgText }
             ],
-            model: 'llama3-8b-8192', // FIX
+            model: 'llama-3.3-70b-versatile', // FIX
           });
           const translated = res.choices[0].message.content;
           if (!translated || !translated.trim()) {
@@ -587,7 +587,7 @@ RULES:
               { role: 'system', content: 'You are a helpful assistant in a WhatsApp group. Answer clearly and concisely in plain text. No markdown formatting.' },
               { role: 'user', content: question }
             ],
-            model: 'llama3-8b-8192', // FIX
+            model: 'llama-3.3-70b-versatile', // FIX
           });
           const answer = res.choices[0].message.content;
           if (!answer || !answer.trim()) {
