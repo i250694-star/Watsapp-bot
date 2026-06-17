@@ -34,6 +34,7 @@ const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
 // ─── JID helpers ─────────────────────────────────────────────────────────────
 
+// Only used to resolve @lid DM chats (not group participants)
 const lidToJid = new Map();
 
 function normalizeJid(jid) {
@@ -45,29 +46,32 @@ function normalizeJid(jid) {
   return jid.replace(/:\d+@/, '@');
 }
 
+// Resolves the chat JID we store messages under and use for group replies
 function resolveChatJid(msg, sock) {
   const raw = msg.key.remoteJid;
   if (!raw) return null;
-  if (raw.endsWith('@g.us')) return raw;
+  if (raw.endsWith('@g.us')) return raw;       // group — always fine as-is
   const resolved = normalizeJid(raw);
   if (resolved) return resolved;
   if (sock.contacts && sock.contacts[raw]) {
     const c = sock.contacts[raw];
     if (c.id && !c.id.endsWith('@lid')) return normalizeJid(c.id);
   }
-  return raw;
+  return raw; // last resort — let Baileys try
 }
 
+// Tracks @lid → real JID mapping for DM chats only
 function trackLid(msg) {
   const raw = msg.key.remoteJid;
   const lid = raw?.endsWith('@lid') ? raw : null;
+  if (!lid) return;
   const participant = msg.key?.participant;
-  if (lid && participant && !participant.endsWith('@lid')) {
+  if (participant && !participant.endsWith('@lid')) {
     lidToJid.set(lid, normalizeJid(participant));
     return;
   }
   const ctxJid = msg.message?.extendedTextMessage?.contextInfo?.participant;
-  if (lid && ctxJid && !ctxJid.endsWith('@lid')) {
+  if (ctxJid && !ctxJid.endsWith('@lid')) {
     lidToJid.set(lid, normalizeJid(ctxJid));
   }
 }
@@ -199,9 +203,12 @@ async function startBot() {
       const msg = m.messages[0];
       if (!msg || !msg.message) return;
 
+      // Track @lid → real JID for DM chats
       trackLid(msg);
 
       const text = getText(msg);
+
+      // chat: resolved JID used for group replies and DB storage
       const chat = resolveChatJid(msg, sock);
       if (!chat) return;
 
@@ -211,19 +218,12 @@ async function startBot() {
       const timestamp = Number(msg.messageTimestamp);
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
 
-      // DEBUG — remove once DM issue is confirmed fixed
-      console.log('--- incoming ---');
-      console.log('remoteJid:', msg.key.remoteJid);
-      console.log('participant raw:', msg.key.participant);
-      console.log('chat resolved:', chat);
-      console.log('isGroup:', isGroup);
-
+      // replyTo:
+      // - groups: use raw msg.key.participant (works with @lid — Baileys v7 handles it)
+      // - DMs: use resolved chat JID
       const replyTo = isGroup
-        ? (msg.key.fromMe ? chat : normalizeJid(msg.key.participant) || chat)
+        ? (msg.key.fromMe ? chat : (msg.key.participant || chat))
         : chat;
-
-      console.log('replyTo:', replyTo);
-      console.log('----------------');
 
       if (text && text.trim().startsWith('/')) {
         const parts = text.trim().split(/\s+/);
@@ -291,7 +291,7 @@ async function startBot() {
               messages: [
                 {
                   role: 'system',
-                  content: `You are summarizing a voice note transcript. 
+                  content: `You are summarizing a voice note transcript.
 RULES:
 - Write exactly ${bulletCount} bullet points starting with "• "
 - Cover all important points mentioned
