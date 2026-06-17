@@ -116,7 +116,7 @@ STRICT RULES:
       },
       { role: 'user', content: `Chat log:\n${txt}` }
     ],
-    model: 'llama3-8b-8192', // FIX: Lower model profile to respect TPM ceilings
+    model: 'llama-3.3-11b-vision-instant', // FIX: Lower model profile to respect TPM ceilings
   });
   return res.choices[0].message.content;
 }
