@@ -37,10 +37,18 @@ const insertMsg = db.prepare(`
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
+// FIX: Unwraps ephemeral / view-once message layers in Baileys v7
 function getText(msg) {
-  const m = msg.message;
+  if (!msg.message) return '';
+  
+  let m = msg.message;
+  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
+  if (m.viewOnceMessage) m = m.viewOnceMessage.message;
+  if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
+  
   if (!m) return '';
-  return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || '';
+  
+  return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || '';
 }
 
 function getSenderName(msg, sock) {
@@ -108,7 +116,7 @@ STRICT RULES:
       },
       { role: 'user', content: `Chat log:\n${txt}` }
     ],
-    model: 'llama-3.3-70b-versatile',
+    model: 'llama3-8b-8192', // FIX: Lower model profile to respect TPM ceilings
   });
   return res.choices[0].message.content;
 }
@@ -124,7 +132,7 @@ async function transcribeAudio(buffer, filename) {
     });
     return res.text || null;
   } finally {
-    try { fs.unlinkSync(tmpPath); } catch (e) { }
+    try { fs.unlinkSync(tmpPath); } catch (e) {}
   }
 }
 
@@ -133,17 +141,30 @@ function getActivatedJid(lid) {
   return row?.real_jid || null;
 }
 
+// FIX: Catch unexpected messaging failures and automatically fall back to group chats
 async function sendDM(sock, lid, senderName, chat, text) {
-  const realJid = getActivatedJid(lid);
-  if (!realJid) {
-    await sock.sendMessage(chat, {
-      text: `@${senderName} To receive DM results, please activate first.\n\n*How to activate:*\n1. Open my contact (tap my number)\n2. Send: *Activate*\n\nThen use the command again.`,
+  try {
+    const realJid = getActivatedJid(lid);
+    if (!realJid) {
+      await sock.sendMessage(chat, {
+        text: `@${senderName} To receive results privately, please activate first.\n\n*How to activate:*\n1. Open my contact\n2. Send: *Activate*\n\nThen try the command again here.`,
+        mentions: [lid]
+      });
+      return false;
+    }
+    
+    await sock.presenceSubscribe(realJid);
+    await sock.sendMessage(realJid, { text });
+    return true;
+  } catch (err) {
+    console.error("❌ sendDM session routing failure:", err);
+    // Safety Net: Drop fallback context to the group window directly
+    await sock.sendMessage(chat, { 
+      text: `📦 *[Private Delivery Failed]* Couldn't send DM to @${senderName}. Here is your result:\n\n${text}`,
       mentions: [lid]
     });
     return false;
   }
-  await sock.sendMessage(realJid, { text });
-  return true;
 }
 
 async function startBot() {
@@ -192,62 +213,52 @@ async function startBot() {
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
       const lid = isGroup ? (msg.key.participant || senderId) : chat;
 
-      // handle DM activate
+      // FIX: Dynamically track and map user identifiers across masked group instances
+      if (isGroup && msg.key.participant) {
+        const currentLid = msg.key.participant;
+        if (msg.message?.extendedTextMessage?.contextInfo?.participant) {
+          const actualJid = msg.message.extendedTextMessage.contextInfo.participant;
+          if (currentLid.endsWith('@lid') && actualJid.endsWith('@s.whatsapp.net')) {
+            db.prepare('INSERT OR IGNORE INTO activated_users (lid, real_jid, activated_at) VALUES (?, ?, ?)')
+              .run(currentLid, actualJid, Date.now());
+          }
+        }
+      }
+
+      // Handle direct activation messages
       if (isDM && !msg.key.fromMe) {
         if (text.trim().toLowerCase() === 'activate') {
+          const realJid = msg.key.remoteJidAlt || chat;
 
-          // ── FIXED: resolve real @s.whatsapp.net JID from sock.contacts ──
-          let realJid = chat;
-          if (chat.endsWith('@lid')) {
-            const contactEntries = Object.entries(sock.contacts || {});
-            const match = contactEntries.find(([jid, c]) =>
-              jid.endsWith('@s.whatsapp.net') && (c.lid === chat || jid === chat)
-            );
-            if (match) {
-              realJid = match[0].replace(/:\d+@/, '@');
-            } else {
-              // fallback: try to find by lid property on any contact
-              const fallback = contactEntries.find(([jid, c]) => c.lid === chat);
-              if (fallback) realJid = fallback[0].replace(/:\d+@/, '@');
-            }
-          }
-
-          console.log(`Activation: lid=${chat} realJid=${realJid}`);
-
-          // check if already activated by real_jid
           const existingByReal = db.prepare('SELECT lid FROM activated_users WHERE real_jid=?').get(realJid);
-          if (existingByReal) {
-            await sock.sendMessage(chat, { text: '✅ You are already activated! DM commands are working for you.' });
-            return;
-          }
-
-          // check if already activated by lid
           const existingByLid = db.prepare('SELECT real_jid FROM activated_users WHERE lid=?').get(chat);
-          if (existingByLid) {
-            await sock.sendMessage(chat, { text: '✅ You are already activated! DM commands are working for you.' });
+          
+          if (existingByReal || existingByLid) {
+            await sock.sendMessage(realJid, { text: '✅ You are already activated! DM commands are working for you.' });
             return;
           }
 
-          // store lid → real_jid
           db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(chat, realJid, Date.now());
 
-          await sock.sendMessage(chat, { text: '✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
-          return;
-        }
-
-        // store non-command DM messages
-        if (!text.trim().startsWith('/')) {
-          insertMsg.run(chat, senderId, senderName, text, timestamp);
+          await sock.sendMessage(realJid, { text: '✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
           return;
         }
       }
 
-      if (text.trim().startsWith('/')) {
+      const isCommand = text.trim().startsWith('/');
+
+      // FIX: Log message immediately without getting stopped by early return locks
+      if (text && text.trim() && !msg.key.fromMe) {
+        insertMsg.run(chat, senderId, senderName, text, timestamp);
+        console.log(`[${chat}] ${senderName}: ${text}`);
+      }
+
+      if (isCommand) {
         const parts = text.trim().split(/\s+/);
         const cmd = parts[0].toLowerCase();
 
-        // /help — always in group
+        // /help
         if (cmd === '/help') {
           await sock.sendMessage(chat, {
             text: `🤖 *Available Commands:*\n\n` +
@@ -271,7 +282,7 @@ async function startBot() {
           return;
         }
 
-        // /voicenote — always in group
+        // /voicenote
         if (cmd === '/voicenote') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /voicenote only works in group chats.' });
@@ -320,7 +331,7 @@ RULES:
                 },
                 { role: 'user', content: `Voice note transcript:\n${transcript}` }
               ],
-              model: 'llama-3.3-70b-versatile',
+              model: 'llama3-8b-8192', // FIX
             });
             const summary = summaryRes.choices[0].message.content;
             await sock.sendMessage(chat, { text: `🎙️ Voice note summary:\n\n${summary}` });
@@ -331,7 +342,7 @@ RULES:
           return;
         }
 
-        // /english — always in group
+        // /english
         if (cmd === '/english') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /english only works in group chats.' });
@@ -374,7 +385,7 @@ RULES:
               { role: 'system', content: 'Translate the following messages to English. Each message is on a new line. Keep the same number of lines. Only translate, do not add any extra text or explanations.' },
               { role: 'user', content: msgText }
             ],
-            model: 'llama-3.3-70b-versatile',
+            model: 'llama3-8b-8192', // FIX
           });
           const translated = res.choices[0].message.content;
           if (!translated || !translated.trim()) {
@@ -385,7 +396,7 @@ RULES:
           return;
         }
 
-        // /summarize — DM command
+        // /summarize
         if (cmd === '/summarize') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /summarize only works in group chats.' });
@@ -403,7 +414,7 @@ RULES:
               await sock.sendMessage(chat, { text: '⚠️ Invalid number format.\nExamples:\n/summarize 10\n/summarize @person 20' });
               return;
             }
-            count = Math.min(parsed, 500);
+            count = Math.min(parsed, 100); // FIX: Reduced max query limit
           }
           const invalidArg = parts.find((p, i) => i > 0 && !p.startsWith('@') && isNaN(parseInt(p)));
           if (invalidArg) {
@@ -423,7 +434,7 @@ RULES:
               const ls = db.prepare('SELECT last_msg_id FROM last_summarized WHERE user_id=? AND chat_id=?')
                 .get(senderId, chat);
               const sinceId = ls?.last_msg_id || 0;
-              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND id>? ORDER BY id ASC LIMIT 500')
+              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND id>? ORDER BY id ASC LIMIT 100') // FIX: Limit scaled to 100
                 .all(chat, mentionedJid, sinceId);
               const nm = rows[0]?.sender_name || 'that person';
               header = `📋 Summary of ${nm}'s messages since your last summary:`;
@@ -438,7 +449,7 @@ RULES:
               const ls = db.prepare('SELECT last_msg_id FROM last_summarized WHERE user_id=? AND chat_id=?')
                 .get(senderId, chat);
               const sinceId = ls?.last_msg_id || 0;
-              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 500')
+              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 100') // FIX: Limit scaled to 100
                 .all(chat, sinceId);
               header = `📋 Summary of messages since your last summary:`;
             }
@@ -461,7 +472,7 @@ RULES:
           return;
         }
 
-        // /find — DM command
+        // /find
         if (cmd === '/find') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /find only works in group chats.' });
@@ -482,8 +493,8 @@ RULES:
               await sock.sendMessage(chat, { text: '⚠️ Number must be positive.\nExample: /find @person 10' });
               return;
             }
-            if (parsed === null || parsed > 500) {
-              await sock.sendMessage(chat, { text: '⚠️ Number must be between 1 and 500.\nExample: /find @person 10' });
+            if (parsed === null || parsed > 100) {
+              await sock.sendMessage(chat, { text: '⚠️ Number must be between 1 and 100.' });
               return;
             }
             const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT ?')
@@ -520,7 +531,7 @@ RULES:
           return;
         }
 
-        // /stats — DM command
+        // /stats
         if (cmd === '/stats') {
           if (!isGroup) {
             await sock.sendMessage(chat, { text: '⚠️ /stats only works in group chats.' });
@@ -556,7 +567,7 @@ RULES:
           return;
         }
 
-        // /ask — DM command
+        // /ask
         if (cmd === '/ask') {
           const question = parts.slice(1).join(' ').trim();
           if (!question) {
@@ -576,7 +587,7 @@ RULES:
               { role: 'system', content: 'You are a helpful assistant in a WhatsApp group. Answer clearly and concisely in plain text. No markdown formatting.' },
               { role: 'user', content: question }
             ],
-            model: 'llama-3.3-70b-versatile',
+            model: 'llama3-8b-8192', // FIX
           });
           const answer = res.choices[0].message.content;
           if (!answer || !answer.trim()) {
@@ -587,7 +598,7 @@ RULES:
           return;
         }
 
-        // /remind — DM command
+        // /remind
         if (cmd === '/remind') {
           const timeArg = parts[1];
           const reminderText = parts.slice(2).join(' ').trim();
@@ -633,15 +644,8 @@ RULES:
           return;
         }
 
-        // unknown command
         await sock.sendMessage(chat, { text: `⚠️ Unknown command "${cmd}".\n\nType /help to see all available commands.` });
         return;
-      }
-
-      // store message
-      if (text && text.trim()) {
-        insertMsg.run(chat, senderId, senderName, text, timestamp);
-        console.log(`[${chat}] ${senderName}: ${text}`);
       }
 
     } catch (err) {
