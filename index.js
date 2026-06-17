@@ -137,7 +137,9 @@ async function transcribeAudio(buffer, filename) {
 }
 
 function getActivatedJid(lid) {
-  const row = db.prepare('SELECT real_jid FROM activated_users WHERE lid=?').get(lid);
+  let row = db.prepare("SELECT real_jid FROM activated_users WHERE lid=?").get(lid);
+  if (row?.real_jid) return row.real_jid;
+  row = db.prepare("SELECT real_jid FROM activated_users WHERE real_jid=?").get(lid);
   return row?.real_jid || null;
 }
 
@@ -153,8 +155,12 @@ async function sendDM(sock, lid, senderName, chat, text) {
       return false;
     }
     
+    console.log(`[sendDM] Attempting DM to: ${realJid}`);
     await sock.presenceSubscribe(realJid);
+    // Give the presence/session handshake time to complete before sending
+    await new Promise(res => setTimeout(res, 1500));
     await sock.sendMessage(realJid, { text });
+    console.log(`[sendDM] ✅ DM sent to: ${realJid}`);
     return true;
   } catch (err) {
     console.error("❌ sendDM session routing failure:", err);
@@ -228,18 +234,17 @@ async function startBot() {
       // Handle direct activation messages
       if (isDM && !msg.key.fromMe) {
         if (text.trim().toLowerCase() === 'activate') {
-          const realJid = msg.key.remoteJidAlt || chat;
+          // In a DM, chat IS the sender's real JID (e.g. 923001234567@s.whatsapp.net)
+          const realJid = chat;
 
-          const existingByReal = db.prepare('SELECT lid FROM activated_users WHERE real_jid=?').get(realJid);
-          const existingByLid = db.prepare('SELECT real_jid FROM activated_users WHERE lid=?').get(chat);
-          
-          if (existingByReal || existingByLid) {
-            await sock.sendMessage(realJid, { text: '✅ You are already activated! DM commands are working for you.' });
-            return;
-          }
+          // Wipe any stale entries for this real JID so a fresh re-activation always works
+          db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
 
+          // Store realJid as BOTH lid and real_jid.
+          // The auto-mapping block above will overwrite the lid column with the
+          // correct @lid value the next time this person sends a message in a group.
           db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
-            .run(chat, realJid, Date.now());
+            .run(realJid, realJid, Date.now());
 
           await sock.sendMessage(realJid, { text: '✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
           return;
