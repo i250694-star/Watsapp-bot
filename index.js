@@ -124,21 +124,89 @@ async function transcribeAudio(buffer, filename) {
     const res = await groq.audio.transcriptions.create({
       file: fs.createReadStream(tmpPath),
       model: 'whisper-large-v3-turbo',
-      response_format: 'json',
+      response_format: 'verbose_json',
+      language: 'ur',
     });
-    return res.text || null;
+    return { text: res.text || null, segments: res.segments || [] };
   } finally {
     try { fs.unlinkSync(tmpPath); } catch (e) {}
   }
 }
 
+async function analyzeVoiceNote(transcript, segments) {
+  if (!transcript || !transcript.trim()) return null;
+
+  // Detect if it's likely a song based on patterns
+  const songKeywords = ['chorus', 'verse', 'bridge', 'lyrics'];
+  const hasRepetition = segments && segments.length > 2 &&
+    segments.some((s, i) => i > 0 && s.text.trim() === segments[i - 1]?.text?.trim());
+  const looksLikeSong = hasRepetition || songKeywords.some(k => transcript.toLowerCase().includes(k));
+
+  const wordCount = transcript.split(' ').length;
+  const bulletCount = wordCount < 50 ? 2 : wordCount < 150 ? 3 : 5;
+
+  // Check for low confidence / mumbling using segment avg_logprob if available
+  const avgConfidence = segments && segments.length > 0
+    ? segments.reduce((sum, s) => sum + (s.avg_logprob || 0), 0) / segments.length
+    : 0;
+  const isMumbled = avgConfidence < -1.0;
+
+  let systemPrompt;
+  if (looksLikeSong) {
+    systemPrompt = `You are analyzing a voice note that appears to contain a song or music.
+RULES:
+- First line MUST be: "🎵 This appears to be a song/nasheed"
+- Then write ${bulletCount} bullet points starting with "• "
+- Mention the language (Urdu/Hindi/English etc)
+- Describe the theme or mood of the song (love, religious, sad, motivational etc)
+- Mention any artist or song name if you can recognize it from the lyrics
+- Write in English
+- Do not reproduce full lyrics, just describe the content`;
+  } else if (isMumbled) {
+    systemPrompt = `You are analyzing a voice note that has unclear or mumbled audio.
+RULES:
+- First line MUST be: "⚠️ Audio was unclear in parts, best effort summary:"
+- Write ${bulletCount} bullet points starting with "• " based on what could be understood
+- Write in English even if content is in Urdu or Roman Urdu
+- If something was truly unclear, say "• [unclear section]" for that point
+- Do not make up content that wasn't in the transcript`;
+  } else {
+    systemPrompt = `You are summarizing a voice note transcript.
+RULES:
+- Write exactly ${bulletCount} bullet points starting with "• "
+- Cover all important points mentioned
+- Write in English even if transcript is in Urdu or Roman Urdu
+- Be concise
+- Do not add anything not in the transcript`;
+  }
+
+  const summaryRes = await groq.chat.completions.create({
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: `Voice note transcript:\n${transcript}` }
+    ],
+    model: 'llama-3.3-70b-versatile',
+  });
+  return summaryRes.choices[0].message.content;
+}
+
 function getActivatedJid(lid) {
-  // Try matching by lid first (masked @lid group identity)
   let row = db.prepare('SELECT real_jid FROM activated_users WHERE lid=?').get(lid);
   if (row?.real_jid) return row.real_jid;
-  // Fallback: lid might itself be a real JID (before first group message after activation)
   row = db.prepare('SELECT real_jid FROM activated_users WHERE real_jid=?').get(lid);
   return row?.real_jid || null;
+}
+
+// Deliver result — to group if replyInGroup=true, otherwise DM
+async function deliver(sock, lid, senderName, chat, text, replyInGroup) {
+  if (replyInGroup) {
+    await sock.sendMessage(chat, {
+      text: `@${senderName}\n\n${text}`,
+      mentions: [lid]
+    });
+    return true;
+  }
+  return await sendDM(sock, lid, senderName, chat, text);
 }
 
 async function sendDM(sock, lid, senderName, chat, text) {
@@ -146,7 +214,7 @@ async function sendDM(sock, lid, senderName, chat, text) {
     const realJid = getActivatedJid(lid);
     if (!realJid) {
       await sock.sendMessage(chat, {
-        text: `@${senderName} To receive results privately, please activate first.\n\n*How to activate:*\n1. Open this bot's contact\n2. Send: *Activate*\n\nThen try the command again here.`,
+        text: `@${senderName} To receive results privately, please activate first.\n\n*How to activate:*\n1. Open this bot's contact\n2. Send: *Activate*\n\nThen try the command again here. Or use */here [command]* to get results in this group.`,
         mentions: [lid]
       });
       return false;
@@ -154,7 +222,6 @@ async function sendDM(sock, lid, senderName, chat, text) {
 
     console.log(`[sendDM] Sending to realJid: ${realJid} (ends with: ${realJid.split('@')[1]})`);
 
-    // onWhatsApp does NOT support @lid — skip it for lid JIDs and send directly
     if (realJid.endsWith('@lid')) {
       console.log('[sendDM] Target is @lid, sending directly without onWhatsApp resolve');
       await sock.sendMessage(realJid, { text });
@@ -162,7 +229,6 @@ async function sendDM(sock, lid, senderName, chat, text) {
       return true;
     }
 
-    // For @s.whatsapp.net — verify the number exists on WhatsApp first
     const results = await sock.onWhatsApp(realJid);
     const result = results?.[0];
     if (!result?.exists) {
@@ -237,7 +303,7 @@ async function startBot() {
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
       const lid = isGroup ? (msg.key.participant || senderId) : chat;
 
-      // Auto-map @lid -> real JID when we see a quoted message with both
+      // Auto-map @lid -> real JID
       if (isGroup && msg.key.participant) {
         const currentLid = msg.key.participant;
         if (msg.message?.extendedTextMessage?.contextInfo?.participant) {
@@ -256,17 +322,12 @@ async function startBot() {
           const realJid = chat;
           const botJid = sock.user?.id ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : null;
 
-          // Block self-activation (bot's own number DMing itself)
           if (botJid && realJid.split('@')[0] === botJid.split('@')[0]) {
             console.warn('[Activate] Blocked self-activation from bot JID:', realJid);
             return;
           }
 
-          // Clear any stale entry for this JID
           db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
-
-          // Save. lid = realJid for now; auto-map block will update lid to @lid
-          // the next time this person sends a message in a group.
           db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(realJid, realJid, Date.now());
 
@@ -276,7 +337,8 @@ async function startBot() {
         }
       }
 
-      const isCommand = text.trim().startsWith('/');
+      const trimmedText = text.trim();
+      const isCommand = trimmedText.startsWith('/');
 
       if (text && text.trim() && !msg.key.fromMe) {
         insertMsg.run(chat, senderId, senderName, text, timestamp);
@@ -284,8 +346,22 @@ async function startBot() {
       }
 
       if (isCommand) {
-        const parts = text.trim().split(/\s+/);
-        const cmd = parts[0].toLowerCase();
+        const parts = trimmedText.split(/\s+/);
+        let cmd = parts[0].toLowerCase();
+
+        // Detect /here prefix — strip it and set replyInGroup = true
+        let replyInGroup = false;
+        let effectiveParts = parts;
+
+        if (cmd === '/here') {
+          if (parts.length < 2) {
+            await sock.sendMessage(chat, { text: '⚠️ Please specify a command after /here.\nExample: /here summarize 20' });
+            return;
+          }
+          replyInGroup = true;
+          effectiveParts = parts.slice(1);
+          cmd = effectiveParts[0].toLowerCase();
+        }
 
         // /help
         if (cmd === '/help') {
@@ -301,11 +377,14 @@ async function startBot() {
               `*/stats 30min* — activity in last 30 minutes\n` +
               `*/stats 1hr 30min* — activity in last 1hr 30min\n` +
               `*/stats @person* — activity of a specific person\n\n` +
-              `*/voicenote* — reply to a voice note with this to get a summary\n\n` +
-              `*/english @person 5* — translate last 5 messages of that person to English\n\n` +
+              `*/voicenote* — reply to a voice note to get a smart summary\n\n` +
+              `*/english @person 5* — translate last 5 messages of that person to English\n` +
+              `*/english* — reply to any message to translate it to English\n\n` +
               `*/ask question* — ask AI anything\n\n` +
               `*/remind 10min do homework* — get a reminder\n\n` +
               `*Time formats:* 30sec, 10min, 2hr, or combined: 1hr 30min 20sec\n\n` +
+              `💡 *Tip:* Add */here* before any command to get the result in this group instead of DM.\n` +
+              `Example: */here summarize 20*\n\n` +
               `💡 *To receive results privately, send* *Activate* *to this bot's DM first.*`
           });
           return;
@@ -327,7 +406,7 @@ async function startBot() {
             await sock.sendMessage(chat, { text: '⚠️ The message you replied to is not a voice note. Please reply to a voice note.' });
             return;
           }
-          await sock.sendMessage(chat, { text: '⏳ Transcribing voice note, please wait...' });
+          await sock.sendMessage(chat, { text: '⏳ Processing voice note, please wait...' });
           try {
             const buf = await downloadMediaMessage(
               { ...msg, message: { audioMessage: quoted.audioMessage || quoted.pttMessage } },
@@ -339,31 +418,21 @@ async function startBot() {
               await sock.sendMessage(chat, { text: '⚠️ Could not download the voice note. Please try again.' });
               return;
             }
-            const transcript = await transcribeAudio(buf, 'voicenote.ogg');
+            const { text: transcript, segments } = await transcribeAudio(buf, 'voicenote.ogg');
             if (!transcript || !transcript.trim()) {
-              await sock.sendMessage(chat, { text: '⚠️ Could not transcribe the voice note. It may be too short or silent.' });
+              await sock.sendMessage(chat, { text: '⚠️ Could not transcribe the voice note. It may be too short, silent, or in an unsupported language.' });
               return;
             }
-            const wordCount = transcript.split(' ').length;
-            const bulletCount = wordCount < 50 ? 2 : wordCount < 150 ? 3 : 5;
-            const summaryRes = await groq.chat.completions.create({
-              messages: [
-                {
-                  role: 'system',
-                  content: `You are summarizing a voice note transcript.
-RULES:
-- Write exactly ${bulletCount} bullet points starting with "• "
-- Cover all important points mentioned
-- Write in English even if transcript is in Urdu or Roman Urdu
-- Be concise, 3-5 lines total
-- Do not add anything not in the transcript`
-                },
-                { role: 'user', content: `Voice note transcript:\n${transcript}` }
-              ],
-              model: 'llama-3.3-70b-versatile',
-            });
-            const summary = summaryRes.choices[0].message.content;
-            await sock.sendMessage(chat, { text: `🎙️ Voice note summary:\n\n${summary}` });
+            const summary = await analyzeVoiceNote(transcript, segments);
+            if (!summary) {
+              await sock.sendMessage(chat, { text: '⚠️ Could not analyze the voice note. Please try again.' });
+              return;
+            }
+            if (replyInGroup) {
+              await sock.sendMessage(chat, { text: `🎙️ Voice note summary:\n\n${summary}` });
+            } else {
+              await sock.sendMessage(chat, { text: `🎙️ Voice note summary:\n\n${summary}` });
+            }
           } catch (e) {
             console.error('Voicenote error:', e);
             await sock.sendMessage(chat, { text: '⚠️ Failed to process voice note. Please try again.' });
@@ -377,11 +446,37 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ /english only works in group chats.' });
             return;
           }
-          if (!mentionedJid) {
-            await sock.sendMessage(chat, { text: '⚠️ Please mention a person.\nExample: /english @person 5' });
+
+          // Check if replying to a message
+          const quotedMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
+          const quotedText = quotedMsg
+            ? (quotedMsg.conversation || quotedMsg.extendedTextMessage?.text || quotedMsg.imageMessage?.caption || quotedMsg.videoMessage?.caption || null)
+            : null;
+
+          if (quotedText) {
+            // /english by reply — translate that specific quoted message
+            const res = await groq.chat.completions.create({
+              messages: [
+                { role: 'system', content: 'Translate the following message to English. Only translate, do not add any extra text or explanations.' },
+                { role: 'user', content: quotedText }
+              ],
+              model: 'llama-3.3-70b-versatile',
+            });
+            const translated = res.choices[0].message.content;
+            if (!translated || !translated.trim()) {
+              await sock.sendMessage(chat, { text: '⚠️ Could not translate. Please try again.' });
+              return;
+            }
+            await sock.sendMessage(chat, { text: `🌐 Translation:\n\n${translated}` });
             return;
           }
-          const numArg = parts.find((p, i) => i > 0 && !p.startsWith('@') && p.match(/^-?\d+$/));
+
+          // /english @person N — existing behavior
+          if (!mentionedJid) {
+            await sock.sendMessage(chat, { text: '⚠️ Please mention a person or reply to a message.\nExamples:\n/english @person 5\n/english (as a reply to a message)' });
+            return;
+          }
+          const numArg = effectiveParts.find((p, i) => i > 0 && !p.startsWith('@') && p.match(/^-?\d+$/));
           if (!numArg) {
             await sock.sendMessage(chat, { text: '⚠️ Please specify how many messages.\nExample: /english @person 5' });
             return;
@@ -395,7 +490,7 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ Number must be between 1 and 50.\nExample: /english @person 5' });
             return;
           }
-          const invalidArg = parts.find((p, i) => i > 0 && !p.startsWith('@') && isNaN(parseInt(p)));
+          const invalidArg = effectiveParts.find((p, i) => i > 0 && !p.startsWith('@') && isNaN(parseInt(p)));
           if (invalidArg) {
             await sock.sendMessage(chat, { text: `⚠️ Invalid argument "${invalidArg}".\nUsage: /english @person 5` });
             return;
@@ -431,7 +526,7 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ /summarize only works in group chats.' });
             return;
           }
-          const numArgStr = parts.find((p, i) => i > 0 && !p.startsWith('@') && p.match(/^-?\d+$/));
+          const numArgStr = effectiveParts.find((p, i) => i > 0 && !p.startsWith('@') && p.match(/^-?\d+$/));
           let count = null;
           if (numArgStr) {
             const parsed = parseCount(numArgStr);
@@ -445,7 +540,7 @@ RULES:
             }
             count = Math.min(parsed, 100);
           }
-          const invalidArg = parts.find((p, i) => i > 0 && !p.startsWith('@') && isNaN(parseInt(p)));
+          const invalidArg = effectiveParts.find((p, i) => i > 0 && !p.startsWith('@') && isNaN(parseInt(p)));
           if (invalidArg) {
             await sock.sendMessage(chat, { text: `⚠️ Invalid argument "${invalidArg}".\nUsage:\n/summarize\n/summarize 20\n/summarize @person\n/summarize @person 20` });
             return;
@@ -484,7 +579,7 @@ RULES:
             }
           }
           if (!rows || rows.length === 0) {
-            await sendDM(sock, lid, senderName, chat, 'ℹ️ No new messages to summarize since your last summary.');
+            await deliver(sock, lid, senderName, chat, 'ℹ️ No new messages to summarize since your last summary.', replyInGroup);
             return;
           }
           const lastId = rows[rows.length - 1]?.id;
@@ -494,10 +589,10 @@ RULES:
           }
           const summary = await summarize(rows, groq);
           if (!summary) {
-            await sendDM(sock, lid, senderName, chat, '⚠️ Could not generate summary. Please try again.');
+            await deliver(sock, lid, senderName, chat, '⚠️ Could not generate summary. Please try again.', replyInGroup);
             return;
           }
-          await sendDM(sock, lid, senderName, chat, `${header}\n\n${summary}`);
+          await deliver(sock, lid, senderName, chat, `${header}\n\n${summary}`, replyInGroup);
           return;
         }
 
@@ -511,7 +606,7 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ Please mention a person.\nExamples:\n/find @person 10\n/find @person scaling discussion' });
             return;
           }
-          const secondArg = parts[2];
+          const secondArg = effectiveParts[2];
           if (!secondArg) {
             await sock.sendMessage(chat, { text: '⚠️ Please specify a number or keyword.\nExamples:\n/find @person 10\n/find @person scaling discussion' });
             return;
@@ -529,15 +624,15 @@ RULES:
             const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT ?')
               .all(chat, mentionedJid, parsed);
             if (!rows || rows.length === 0) {
-              await sendDM(sock, lid, senderName, chat, 'ℹ️ This person has no recorded messages in this group yet.');
+              await deliver(sock, lid, senderName, chat, 'ℹ️ This person has no recorded messages in this group yet.', replyInGroup);
               return;
             }
             rows.reverse();
             const personName = rows[0]?.sender_name || 'that person';
             const formatted = rows.map(r => `[${new Date(r.timestamp * 1000).toLocaleTimeString()}] ${r.sender_name}: ${r.text}`).join('\n');
-            await sendDM(sock, lid, senderName, chat, `📨 Last ${parsed} messages from ${personName}:\n\n${formatted}`);
+            await deliver(sock, lid, senderName, chat, `📨 Last ${parsed} messages from ${personName}:\n\n${formatted}`, replyInGroup);
           } else {
-            const keyword = parts.slice(2).join(' ').trim();
+            const keyword = effectiveParts.slice(2).join(' ').trim();
             if (keyword.length < 2) {
               await sock.sendMessage(chat, { text: '⚠️ Keyword too short. Use at least 2 characters.\nExample: /find @person scaling' });
               return;
@@ -549,13 +644,13 @@ RULES:
             const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND text LIKE ? ORDER BY id DESC LIMIT 10')
               .all(chat, mentionedJid, `%${keyword}%`);
             if (!rows || rows.length === 0) {
-              await sendDM(sock, lid, senderName, chat, `ℹ️ No messages found from that person containing "${keyword}".`);
+              await deliver(sock, lid, senderName, chat, `ℹ️ No messages found from that person containing "${keyword}".`, replyInGroup);
               return;
             }
             rows.reverse();
             const personName = rows[0]?.sender_name || 'that person';
             const formatted = rows.map(r => `[${new Date(r.timestamp * 1000).toLocaleTimeString()}] ${r.sender_name}: ${r.text}`).join('\n');
-            await sendDM(sock, lid, senderName, chat, `🔍 Messages from ${personName} about "${keyword}":\n\n${formatted}`);
+            await deliver(sock, lid, senderName, chat, `🔍 Messages from ${personName} about "${keyword}":\n\n${formatted}`, replyInGroup);
           }
           return;
         }
@@ -566,7 +661,7 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ /stats only works in group chats.' });
             return;
           }
-          const timeArgParts = parts.slice(1).filter(p => !p.startsWith('@'));
+          const timeArgParts = effectiveParts.slice(1).filter(p => !p.startsWith('@'));
           const parsed = parseTimeArgs(timeArgParts);
           if (parsed.error) {
             await sock.sendMessage(chat, { text: parsed.error });
@@ -578,27 +673,27 @@ RULES:
             const rows = db.prepare('SELECT sender_name,COUNT(*) as cnt FROM messages WHERE chat_id=? AND sender_id=? AND timestamp>? GROUP BY sender_id')
               .all(chat, mentionedJid, since);
             if (!rows || rows.length === 0) {
-              await sendDM(sock, lid, senderName, chat, `ℹ️ No messages from that person in the last ${label}.`);
+              await deliver(sock, lid, senderName, chat, `ℹ️ No messages from that person in the last ${label}.`, replyInGroup);
               return;
             }
             const r = rows[0];
-            await sendDM(sock, lid, senderName, chat, `📊 ${r.sender_name}'s activity in the last ${label}:\n\n${r.cnt} messages sent`);
+            await deliver(sock, lid, senderName, chat, `📊 ${r.sender_name}'s activity in the last ${label}:\n\n${r.cnt} messages sent`, replyInGroup);
           } else {
             const rows = db.prepare('SELECT sender_name,COUNT(*) as cnt FROM messages WHERE chat_id=? AND timestamp>? GROUP BY sender_id ORDER BY cnt DESC')
               .all(chat, since);
             if (!rows || rows.length === 0) {
-              await sendDM(sock, lid, senderName, chat, `ℹ️ No messages recorded in the last ${label}.`);
+              await deliver(sock, lid, senderName, chat, `ℹ️ No messages recorded in the last ${label}.`, replyInGroup);
               return;
             }
             const lines = rows.map((r, i) => `${i + 1}. ${r.sender_name}: ${r.cnt} messages`).join('\n');
-            await sendDM(sock, lid, senderName, chat, `📊 Activity in last ${label}:\n\n${lines}`);
+            await deliver(sock, lid, senderName, chat, `📊 Activity in last ${label}:\n\n${lines}`, replyInGroup);
           }
           return;
         }
 
         // /ask
         if (cmd === '/ask') {
-          const question = parts.slice(1).join(' ').trim();
+          const question = effectiveParts.slice(1).join(' ').trim();
           if (!question) {
             await sock.sendMessage(chat, { text: '⚠️ Please provide a question.\nExample: /ask what is photosynthesis' });
             return;
@@ -623,14 +718,14 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ Could not get an answer. Please try again.' });
             return;
           }
-          await sendDM(sock, lid, senderName, chat, `🤖 ${answer}`);
+          await deliver(sock, lid, senderName, chat, `🤖 ${answer}`, replyInGroup);
           return;
         }
 
         // /remind
         if (cmd === '/remind') {
-          const timeArg = parts[1];
-          const reminderText = parts.slice(2).join(' ').trim();
+          const timeArg = effectiveParts[1];
+          const reminderText = effectiveParts.slice(2).join(' ').trim();
           if (!timeArg) {
             await sock.sendMessage(chat, { text: '⚠️ Please specify a time.\nExamples:\n/remind 10min do homework\n/remind 1hr call someone\n/remind 30sec test' });
             return;
@@ -660,16 +755,35 @@ RULES:
             await sock.sendMessage(chat, { text: '⚠️ Maximum reminder time is 24 hours.' });
             return;
           }
-          const activated = await sendDM(sock, lid, senderName, chat, `⏰ Reminder set! I'll remind you in ${timeArg}: "${reminderText}"`);
-          if (!activated) return;
-          setTimeout(async () => {
-            try {
-              const realJid = getActivatedJid(lid);
-              if (realJid) await sock.sendMessage(realJid, { text: `⏰ Reminder: ${reminderText}` });
-            } catch (e) {
-              console.error('Reminder send failed:', e);
-            }
-          }, ms);
+
+          if (replyInGroup) {
+            // For /here remind — confirm in group, reminder also goes to group
+            await sock.sendMessage(chat, {
+              text: `@${senderName} ⏰ Reminder set! I'll remind you here in ${timeArg}: "${reminderText}"`,
+              mentions: [lid]
+            });
+            setTimeout(async () => {
+              try {
+                await sock.sendMessage(chat, {
+                  text: `@${senderName} ⏰ Reminder: ${reminderText}`,
+                  mentions: [lid]
+                });
+              } catch (e) {
+                console.error('Reminder send failed:', e);
+              }
+            }, ms);
+          } else {
+            const activated = await sendDM(sock, lid, senderName, chat, `⏰ Reminder set! I'll remind you in ${timeArg}: "${reminderText}"`);
+            if (!activated) return;
+            setTimeout(async () => {
+              try {
+                const realJid = getActivatedJid(lid);
+                if (realJid) await sock.sendMessage(realJid, { text: `⏰ Reminder: ${reminderText}` });
+              } catch (e) {
+                console.error('Reminder send failed:', e);
+              }
+            }, ms);
+          }
           return;
         }
 
