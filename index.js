@@ -133,18 +133,12 @@ function getActivatedJid(lid) {
   return row?.real_jid||null;
 }
 
-function isActivated(lid) {
-  return !!getActivatedJid(lid);
-}
-
 async function sendDM(sock,lid,senderName,chat,text) {
   const realJid = getActivatedJid(lid);
   if (!realJid) {
-    // tag them in group telling them to activate
-    const mentionId = lid;
     await sock.sendMessage(chat,{
       text:`@${senderName} To receive DM results, please activate first.\n\n*How to activate:*\n1. Open my contact (tap my number)\n2. Send: *Activate*\n\nThen use the command again.`,
-      mentions:[mentionId]
+      mentions:[lid]
     });
     return false;
   }
@@ -196,48 +190,46 @@ async function startBot() {
       const senderName = getSenderName(msg,sock);
       const timestamp = Number(msg.messageTimestamp);
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0]||null;
+      const lid = isGroup ? (msg.key.participant||senderId) : chat;
 
-      // handle DM "Activate" message
+      // handle DM activate
       if (isDM&&!msg.key.fromMe) {
         if (text.trim().toLowerCase()==='activate') {
-          const realJid = chat; // in a DM, chat IS their real JID
-          // we need their lid — check if we have it from group messages
-          // store by real_jid so we can look up both ways
-          const existing = db.prepare('SELECT lid FROM activated_users WHERE real_jid=?').get(realJid);
-          if (existing) {
+          // use remoteJidAlt if available, otherwise fall back to remoteJid
+          const realJid = msg.key.remoteJidAlt||chat;
+
+          // check if already activated by real_jid
+          const existingByReal = db.prepare('SELECT lid FROM activated_users WHERE real_jid=?').get(realJid);
+          if (existingByReal) {
             await sock.sendMessage(realJid,{ text:'✅ You are already activated! DM commands are working for you.' });
             return;
           }
-          // store with real_jid as both lid and real_jid for now
-          // will be updated when we see their lid in a group message
+
+          // check if already activated by lid
+          const existingByLid = db.prepare('SELECT real_jid FROM activated_users WHERE lid=?').get(chat);
+          if (existingByLid) {
+            await sock.sendMessage(realJid,{ text:'✅ You are already activated! DM commands are working for you.' });
+            return;
+          }
+
+          // store lid (remoteJid/@lid) → real_jid (remoteJidAlt/@s.whatsapp.net)
           db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
-            .run(realJid,realJid,Date.now());
+            .run(chat,realJid,Date.now());
+
           await sock.sendMessage(realJid,{ text:'✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
           return;
         }
-        // store non-command DM messages normally
+
+        // store non-command DM messages
         if (!text.trim().startsWith('/')) {
           insertMsg.run(chat,senderId,senderName,text,timestamp);
           return;
         }
       }
 
-      // when we see a group message, link their lid to their real_jid if we have it
-      if (isGroup&&!msg.key.fromMe) {
-        const lid = msg.key.participant;
-        if (lid&&lid.endsWith('@lid')) {
-          // check if this person activated via DM — their real_jid would be stored as lid
-          // we can't auto-link here without knowing their real JID
-          // but once they DM us "Activate", we store real_jid
-          // next step: when bot receives any DM from them, we know chat = real_jid
-          // so just ensure activated_users has correct entry
-        }
-      }
-
       if (text.trim().startsWith('/')) {
         const parts = text.trim().split(/\s+/);
         const cmd = parts[0].toLowerCase();
-        const lid = isGroup ? (msg.key.participant||senderId) : senderId;
 
         // /help — always in group
         if (cmd==='/help') {
@@ -436,8 +428,7 @@ RULES:
             }
           }
           if (!rows||rows.length===0) {
-            const sent = await sendDM(sock,lid,senderName,chat,'ℹ️ No new messages to summarize since your last summary.');
-            if (sent) return;
+            await sendDM(sock,lid,senderName,chat,'ℹ️ No new messages to summarize since your last summary.');
             return;
           }
           const lastId = rows[rows.length-1]?.id;
@@ -613,7 +604,6 @@ RULES:
             await sock.sendMessage(chat,{ text:'⚠️ Maximum reminder time is 24 hours.' });
             return;
           }
-          // confirm in group, reminder goes to DM
           const activated = await sendDM(sock,lid,senderName,chat,`⏰ Reminder set! I'll remind you in ${timeArg}: "${reminderText}"`);
           if (!activated) return;
           setTimeout(async()=>{
