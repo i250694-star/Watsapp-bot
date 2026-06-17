@@ -37,17 +37,13 @@ const insertMsg = db.prepare(`
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-// FIX: Unwraps ephemeral / view-once message layers in Baileys v7
 function getText(msg) {
   if (!msg.message) return '';
-  
   let m = msg.message;
   if (m.ephemeralMessage) m = m.ephemeralMessage.message;
   if (m.viewOnceMessage) m = m.viewOnceMessage.message;
   if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
-  
   if (!m) return '';
-  
   return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || '';
 }
 
@@ -116,7 +112,7 @@ STRICT RULES:
       },
       { role: 'user', content: `Chat log:\n${txt}` }
     ],
-    model: 'llama-3.3-70b-versatile', // FIX: Lower model profile to respect TPM ceilings
+    model: 'llama-3.3-70b-versatile',
   });
   return res.choices[0].message.content;
 }
@@ -137,35 +133,57 @@ async function transcribeAudio(buffer, filename) {
 }
 
 function getActivatedJid(lid) {
-  let row = db.prepare("SELECT real_jid FROM activated_users WHERE lid=?").get(lid);
+  // Try matching by lid first (masked @lid group identity)
+  let row = db.prepare('SELECT real_jid FROM activated_users WHERE lid=?').get(lid);
   if (row?.real_jid) return row.real_jid;
-  row = db.prepare("SELECT real_jid FROM activated_users WHERE real_jid=?").get(lid);
+  // Fallback: lid might itself be a real JID (before first group message after activation)
+  row = db.prepare('SELECT real_jid FROM activated_users WHERE real_jid=?').get(lid);
   return row?.real_jid || null;
 }
 
-// FIX: Catch unexpected messaging failures and automatically fall back to group chats
 async function sendDM(sock, lid, senderName, chat, text) {
   try {
     const realJid = getActivatedJid(lid);
     if (!realJid) {
       await sock.sendMessage(chat, {
-        text: `@${senderName} To receive results privately, please activate first.\n\n*How to activate:*\n1. Open my contact\n2. Send: *Activate*\n\nThen try the command again here.`,
+        text: `@${senderName} To receive results privately, please activate first.\n\n*How to activate:*\n1. Open this bot's contact\n2. Send: *Activate*\n\nThen try the command again here.`,
         mentions: [lid]
       });
       return false;
     }
-    
-    console.log(`[sendDM] Attempting DM to: ${realJid}`);
-    await sock.presenceSubscribe(realJid);
-    // Give the presence/session handshake time to complete before sending
-    await new Promise(res => setTimeout(res, 1500));
-    await sock.sendMessage(realJid, { text });
-    console.log(`[sendDM] ✅ DM sent to: ${realJid}`);
+
+    console.log(`[sendDM] Sending to realJid: ${realJid} (ends with: ${realJid.split('@')[1]})`);
+
+    // onWhatsApp does NOT support @lid — skip it for lid JIDs and send directly
+    if (realJid.endsWith('@lid')) {
+      console.log('[sendDM] Target is @lid, sending directly without onWhatsApp resolve');
+      await sock.sendMessage(realJid, { text });
+      console.log(`[sendDM] ✅ Sent to @lid: ${realJid}`);
+      return true;
+    }
+
+    // For @s.whatsapp.net — verify the number exists on WhatsApp first
+    const results = await sock.onWhatsApp(realJid);
+    const result = results?.[0];
+    if (!result?.exists) {
+      console.error(`[sendDM] ❌ JID not found on WhatsApp: ${realJid}`);
+      await sock.sendMessage(chat, {
+        text: `📦 Could not deliver DM to @${senderName} (account not found). Here is your result:\n\n${text}`,
+        mentions: [lid]
+      });
+      return false;
+    }
+
+    console.log(`[sendDM] Resolved: ${result.jid}`);
+    await sock.presenceSubscribe(result.jid);
+    await new Promise(res => setTimeout(res, 800));
+    await sock.sendMessage(result.jid, { text });
+    console.log(`[sendDM] ✅ DM sent to: ${result.jid}`);
     return true;
+
   } catch (err) {
-    console.error("❌ sendDM session routing failure:", err);
-    // Safety Net: Drop fallback context to the group window directly
-    await sock.sendMessage(chat, { 
+    console.error('❌ sendDM failed:', err?.message || err);
+    await sock.sendMessage(chat, {
       text: `📦 *[Private Delivery Failed]* Couldn't send DM to @${senderName}. Here is your result:\n\n${text}`,
       mentions: [lid]
     });
@@ -219,7 +237,7 @@ async function startBot() {
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || null;
       const lid = isGroup ? (msg.key.participant || senderId) : chat;
 
-      // FIX: Dynamically track and map user identifiers across masked group instances
+      // Auto-map @lid -> real JID when we see a quoted message with both
       if (isGroup && msg.key.participant) {
         const currentLid = msg.key.participant;
         if (msg.message?.extendedTextMessage?.contextInfo?.participant) {
@@ -227,25 +245,32 @@ async function startBot() {
           if (currentLid.endsWith('@lid') && actualJid.endsWith('@s.whatsapp.net')) {
             db.prepare('INSERT OR IGNORE INTO activated_users (lid, real_jid, activated_at) VALUES (?, ?, ?)')
               .run(currentLid, actualJid, Date.now());
+            console.log(`[LID-map] Mapped ${currentLid} -> ${actualJid}`);
           }
         }
       }
 
-      // Handle direct activation messages
+      // Handle activation DM
       if (isDM && !msg.key.fromMe) {
         if (text.trim().toLowerCase() === 'activate') {
-          // In a DM, chat IS the sender's real JID (e.g. 923001234567@s.whatsapp.net)
           const realJid = chat;
+          const botJid = sock.user?.id ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : null;
 
-          // Wipe any stale entries for this real JID so a fresh re-activation always works
+          // Block self-activation (bot's own number DMing itself)
+          if (botJid && realJid.split('@')[0] === botJid.split('@')[0]) {
+            console.warn('[Activate] Blocked self-activation from bot JID:', realJid);
+            return;
+          }
+
+          // Clear any stale entry for this JID
           db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
 
-          // Store realJid as BOTH lid and real_jid.
-          // The auto-mapping block above will overwrite the lid column with the
-          // correct @lid value the next time this person sends a message in a group.
+          // Save. lid = realJid for now; auto-map block will update lid to @lid
+          // the next time this person sends a message in a group.
           db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(realJid, realJid, Date.now());
 
+          console.log(`[Activate] ✅ Saved: lid=${realJid} real_jid=${realJid} (type: ${realJid.split('@')[1]})`);
           await sock.sendMessage(realJid, { text: '✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
           return;
         }
@@ -253,7 +278,6 @@ async function startBot() {
 
       const isCommand = text.trim().startsWith('/');
 
-      // FIX: Log message immediately without getting stopped by early return locks
       if (text && text.trim() && !msg.key.fromMe) {
         insertMsg.run(chat, senderId, senderName, text, timestamp);
         console.log(`[${chat}] ${senderName}: ${text}`);
@@ -336,7 +360,7 @@ RULES:
                 },
                 { role: 'user', content: `Voice note transcript:\n${transcript}` }
               ],
-              model: 'llama-3.3-70b-versatile', // FIX
+              model: 'llama-3.3-70b-versatile',
             });
             const summary = summaryRes.choices[0].message.content;
             await sock.sendMessage(chat, { text: `🎙️ Voice note summary:\n\n${summary}` });
@@ -390,7 +414,7 @@ RULES:
               { role: 'system', content: 'Translate the following messages to English. Each message is on a new line. Keep the same number of lines. Only translate, do not add any extra text or explanations.' },
               { role: 'user', content: msgText }
             ],
-            model: 'llama-3.3-70b-versatile', // FIX
+            model: 'llama-3.3-70b-versatile',
           });
           const translated = res.choices[0].message.content;
           if (!translated || !translated.trim()) {
@@ -419,7 +443,7 @@ RULES:
               await sock.sendMessage(chat, { text: '⚠️ Invalid number format.\nExamples:\n/summarize 10\n/summarize @person 20' });
               return;
             }
-            count = Math.min(parsed, 100); // FIX: Reduced max query limit
+            count = Math.min(parsed, 100);
           }
           const invalidArg = parts.find((p, i) => i > 0 && !p.startsWith('@') && isNaN(parseInt(p)));
           if (invalidArg) {
@@ -439,7 +463,7 @@ RULES:
               const ls = db.prepare('SELECT last_msg_id FROM last_summarized WHERE user_id=? AND chat_id=?')
                 .get(senderId, chat);
               const sinceId = ls?.last_msg_id || 0;
-              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND id>? ORDER BY id ASC LIMIT 100') // FIX: Limit scaled to 100
+              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND id>? ORDER BY id ASC LIMIT 100')
                 .all(chat, mentionedJid, sinceId);
               const nm = rows[0]?.sender_name || 'that person';
               header = `📋 Summary of ${nm}'s messages since your last summary:`;
@@ -454,7 +478,7 @@ RULES:
               const ls = db.prepare('SELECT last_msg_id FROM last_summarized WHERE user_id=? AND chat_id=?')
                 .get(senderId, chat);
               const sinceId = ls?.last_msg_id || 0;
-              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 100') // FIX: Limit scaled to 100
+              rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 100')
                 .all(chat, sinceId);
               header = `📋 Summary of messages since your last summary:`;
             }
@@ -592,7 +616,7 @@ RULES:
               { role: 'system', content: 'You are a helpful assistant in a WhatsApp group. Answer clearly and concisely in plain text. No markdown formatting.' },
               { role: 'user', content: question }
             ],
-            model: 'llama-3.3-70b-versatile', // FIX
+            model: 'llama-3.3-70b-versatile',
           });
           const answer = res.choices[0].message.content;
           if (!answer || !answer.trim()) {
