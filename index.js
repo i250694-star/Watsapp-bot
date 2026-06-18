@@ -315,6 +315,34 @@ async function startBot() {
   });
 
   sock.ev.on('creds.update',saveCreds);
+  sock.ev.on('group-participants.update', async (update) => {
+    try {
+      const { id, participants, action } = update;
+      const botJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
+      if (action === 'add' && participants.includes(botJid)) {
+        await sock.sendMessage(id, {
+         text: `👋 *Hey everyone!* Thanks for adding me!\n\n` +
+  `I'm a smart group assistant. You can call me as CatBot 🐱. Here's what I can do:\n\n` +
+  `📋 */summarize* — summarize recent messages\n` +
+  `📊 */stats* — see who's been most active\n` +
+  `🔍 */find @person keyword* — search someone's messages\n` +
+  `🎙️ */voicenote* — reply to a voice note for a summary in group\n` +
+  `🌐 */english @person 5* — translate messages to English in group\n` +
+  `🔥 */roast @person* — roast someone in group😈\n` +
+  `🤖 */ask question* — ask me anything\n` +
+  `⏰ */remind 1hr 30min do homework* — set a reminder\n\n` +
+  `💡 *Tip:* Add */here* before any command to get the result in the group instead of DM.\n` +
+  `Example: */here summarize 20*\n\n` +
+  `🔇 *Mute Access:* Trusted members can use */mute* and */unmute* to restrict bot access for specific people or the whole group. Send *Mute Access* to my DM to request it.\n\n` +
+  `📩 *Complaints?* Send *Complain* to my DM and the admin will look into it.\n\n` +
+  `Type */help* to see all commands with full details.\n` +
+  `💡 Send *Activate* to my DM first to receive results privately.`
+        });
+      }
+    } catch (e) {
+      console.error('Group join intro error:', e);
+    }
+  });
 
   sock.ev.on('messages.upsert',async(m)=>{
     try {
@@ -1011,42 +1039,43 @@ RULES:
         return;
       }
 
-      // /remind
+  //remind
       if (cmd==='/remind') {
-        const timeArg = effectiveParts[1];
-        const reminderText = effectiveParts.slice(2).join(' ').trim();
-        if (!timeArg) {
-          await sock.sendMessage(chat,{ text:'⚠️ Please specify a time.\nExamples:\n/remind 10min do homework\n/remind 1hr call someone\n/remind 30sec test' });
+        // collect time args (sec/min/hr tokens) and reminder text separately
+        const allArgs = effectiveParts.slice(1);
+        const timeTokens = [];
+        const textTokens = [];
+        let reachedText = false;
+        for (const arg of allArgs) {
+          if (!reachedText && arg.match(/^\d+(sec|min|hr)$/)) {
+            timeTokens.push(arg);
+          } else {
+            reachedText = true;
+            textTokens.push(arg);
+          }
+        }
+        if (timeTokens.length === 0) {
+          await sock.sendMessage(chat,{ text:'⚠️ Please specify a time.\nExamples:\n/remind 10min do homework\n/remind 1hr 30min call someone\n/remind 1hr 30min 20sec test' });
           return;
         }
+        const reminderText = textTokens.join(' ').trim();
         if (!reminderText) {
           await sock.sendMessage(chat,{ text:'⚠️ Please specify what to remind you about.\nExample: /remind 10min do homework' });
           return;
         }
-        if (reminderText.length>200) {
+        if (reminderText.length > 200) {
           await sock.sendMessage(chat,{ text:'⚠️ Reminder text too long. Keep it under 200 characters.' });
           return;
         }
-        let ms = 0;
-        let timeNum = 0;
-        if (timeArg.endsWith('sec')) { timeNum=parseInt(timeArg); ms=timeNum*1000; }
-        else if (timeArg.endsWith('min')) { timeNum=parseInt(timeArg); ms=timeNum*60*1000; }
-        else if (timeArg.endsWith('hr')) { timeNum=parseInt(timeArg); ms=timeNum*3600*1000; }
-        else {
-          await sock.sendMessage(chat,{ text:'⚠️ Time format not recognized.\nUse: 30sec, 10min, 1hr\nExample: /remind 10min do homework' });
+        const parsed = parseTimeArgs(timeTokens);
+        if (parsed.error) {
+          await sock.sendMessage(chat,{ text:parsed.error });
           return;
         }
-        if (isNaN(timeNum)||timeNum<=0) {
-          await sock.sendMessage(chat,{ text:'⚠️ Invalid time value. Must be a positive number.\nExample: /remind 10min study' });
-          return;
-        }
-        if (ms>86400*1000) {
-          await sock.sendMessage(chat,{ text:'⚠️ Maximum reminder time is 24 hours.' });
-          return;
-        }
+        const { ms, label } = parsed;
         if (replyInGroup) {
           await sock.sendMessage(chat,{
-            text:`@${senderName} ⏰ Reminder set! I'll remind you here in ${timeArg}: "${reminderText}"`,
+            text:`@${senderName} ⏰ Reminder set! I'll remind you here in ${label}: "${reminderText}"`,
             mentions:[lid]
           });
           setTimeout(async()=>{
@@ -1055,7 +1084,7 @@ RULES:
             } catch(e) { console.error('Reminder send failed:',e); }
           },ms);
         } else {
-          const activated = await sendDM(sock,lid,senderName,chat,`⏰ Reminder set! I'll remind you in ${timeArg}: "${reminderText}"`);
+          const activated = await sendDM(sock,lid,senderName,chat,`⏰ Reminder set! I'll remind you in ${label}: "${reminderText}"`);
           if (!activated) return;
           setTimeout(async()=>{
             try {
@@ -1066,7 +1095,6 @@ RULES:
         }
         return;
       }
-
       // unknown command
       await sock.sendMessage(chat,{ text:`⚠️ Unknown command "${cmd}".\n\nType /help to see all available commands.` });
 
