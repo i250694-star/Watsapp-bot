@@ -81,6 +81,29 @@ function getSenderId(msg) {
   if (msg.key.fromMe) return 'me';
   return msg.key.participant || msg.key.remoteJid;
 }
+async function resolveJidsInText(text, sock) {
+  if (!text || !text.includes('@')) return text;
+  // Match @number (JID mentions stored without domain)
+  const jidPattern = /@(\d{5,})/g;
+  const matches = [...text.matchAll(jidPattern)];
+  if (matches.length === 0) return text;
+
+  let resolved = text;
+  for (const match of matches) {
+    const num = match[1];
+    const jid = num + '@s.whatsapp.net';
+    try {
+      // Try to get name from DB first (most recent sender_name for this JID)
+      const row = db.prepare(
+        'SELECT sender_name FROM messages WHERE sender_id LIKE ? ORDER BY id DESC LIMIT 1'
+      ).get(`%${num}%`);
+      if (row?.sender_name) {
+        resolved = resolved.replace(match[0], `@${row.sender_name}`);
+      }
+    } catch (e) { /* leave as-is if lookup fails */ }
+  }
+  return resolved;
+}
 
 function parseCount(str) {
   if (!str) return null;
@@ -425,12 +448,12 @@ async function startBot() {
         }
         return;
       }
-
-      // store group messages
-      if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
-        insertMsg.run(chat,senderId,senderName,text,timestamp);
-        console.log(`[${chat}] ${senderName}: ${text}`);
-      }
+    // store group messages
+if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
+  const cleanText = await resolveJidsInText(text, sock);
+  insertMsg.run(chat,senderId,senderName,cleanText,timestamp);
+  console.log(`[${chat}] ${senderName}: ${cleanText}`);
+}
 
       const trimmedText = text.trim();
       if (!trimmedText.startsWith('/')) return;
