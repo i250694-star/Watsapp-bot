@@ -173,7 +173,6 @@ async function transcribeAudio(buffer,filename) {
       file:fs.createReadStream(tmpPath),
       model:'whisper-large-v3-turbo',
       response_format:'verbose_json',
-      language:'ur',
     });
     return { text:res.text||null, segments:res.segments||[] };
   } finally {
@@ -191,18 +190,19 @@ async function analyzeVoiceNote(transcript,segments) {
     ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
   const isMumbled = avgConfidence<-1.0;
 
-  // ask the AI itself to decide if it's a song — much more reliable than keyword matching
+  // ask the AI itself to decide if it's a song
   const classifyRes = await groq.chat.completions.create({
     messages:[
       {
         role:'system',
         content:`You are a classifier. Given a transcript, decide if it is:
 1. A SONG or NASHEED (has clear rhyming patterns, repeated chorus lines, poetic meter, or is obviously musical lyrics)
-2. NORMAL SPEECH (conversation, message, explanation, question, story — even if it mentions music topics)
+2. NORMAL SPEECH (conversation, message, explanation, question, story, counting, random sounds — even if it mentions music topics)
 
 IMPORTANT RULES:
 - Just because someone mentions a song, singer, or music topic does NOT make it a song
 - Just because there are a few repeated words does NOT make it a song
+- Counting numbers, testing mic, random sounds = SPEECH
 - Only classify as SONG if the transcript itself reads like actual song lyrics with rhyme/meter/chorus
 - Reply with ONLY one word: SONG or SPEECH`
       },
@@ -234,14 +234,19 @@ RULES:
 - If something was truly unclear, say "• [unclear section]"
 - Do not make up content`;
   } else {
-    systemPrompt = `You are summarizing a voice note transcript. The voice note is in a Pakistani WhatsApp group so may be in Urdu, Roman Urdu, or English.
+    systemPrompt = `You are summarizing a voice note transcript from a Pakistani WhatsApp group.
+The transcript may be in English, Urdu, Roman Urdu, a mix of all three, or even just random sounds/words with no clear language.
+
 RULES:
 - Write exactly ${bulletCount} bullet points starting with "• "
-- Cover all important points
-- Write in English even if the voice note is in Urdu or Roman Urdu
-- Be concise and natural
-- Do not add anything not in the transcript
-- Do not say "the speaker said" — just summarize the content directly`;
+- Write in English
+- If the content is clear speech, summarize the actual meaning
+- If it's a mix of languages, still summarize the overall meaning in English
+- If it's counting, listing things, or testing audio (like "1 2 3" or "hello hello"), say exactly that simply — e.g. "• Speaker appears to be counting or testing the microphone"
+- If the words don't belong to any language or make no clear sense, describe what you hear — e.g. "• Speaker is making sounds or saying random words with no clear meaning"
+- Never invent meaning that isn't there
+- Never hallucinate names or context
+- Be honest if the content is unclear or nonsensical`;
   }
 
   const summaryRes = await groq.chat.completions.create({
