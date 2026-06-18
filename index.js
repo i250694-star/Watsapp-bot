@@ -81,26 +81,23 @@ function getSenderId(msg) {
   if (msg.key.fromMe) return 'me';
   return msg.key.participant || msg.key.remoteJid;
 }
+
 async function resolveJidsInText(text, sock) {
   if (!text || !text.includes('@')) return text;
-  // Match @number (JID mentions stored without domain)
   const jidPattern = /@(\d{5,})/g;
   const matches = [...text.matchAll(jidPattern)];
   if (matches.length === 0) return text;
-
   let resolved = text;
   for (const match of matches) {
     const num = match[1];
-    const jid = num + '@s.whatsapp.net';
     try {
-      // Try to get name from DB first (most recent sender_name for this JID)
       const row = db.prepare(
         'SELECT sender_name FROM messages WHERE sender_id LIKE ? ORDER BY id DESC LIMIT 1'
       ).get(`%${num}%`);
       if (row?.sender_name) {
         resolved = resolved.replace(match[0], `@${row.sender_name}`);
       }
-    } catch (e) { /* leave as-is if lookup fails */ }
+    } catch (e) {}
   }
   return resolved;
 }
@@ -165,22 +162,70 @@ STRICT RULES:
   return res.choices[0].message.content;
 }
 
-async function transcribeAudio(buffer,filename) {
-  const tmpPath = path.join('/tmp',filename);
-  fs.writeFileSync(tmpPath,buffer);
+// Step 1: Quick language detection from a short sample
+async function detectLanguage(audioBuffer) {
+  const tmpPath = path.join('/tmp', 'lang_detect.ogg');
+  fs.writeFileSync(tmpPath, audioBuffer);
   try {
+    // Transcribe a first pass with no language hint — just to detect
     const res = await groq.audio.transcriptions.create({
-      file:fs.createReadStream(tmpPath),
-      model:'whisper-large-v3-turbo',
-      response_format:'verbose_json',
+      file: fs.createReadStream(tmpPath),
+      model: 'whisper-large-v3',
+      response_format: 'verbose_json',
     });
-    return { text:res.text||null, segments:res.segments||[] };
+    // Whisper returns detected language in verbose_json
+    return res.language || null;
+  } catch(e) {
+    return null;
   } finally {
     try { fs.unlinkSync(tmpPath); } catch(e) {}
   }
 }
 
-async function analyzeVoiceNote(transcript,segments) {
+// Step 2: Transcribe with the correct language hint for best accuracy
+async function transcribeAudio(buffer, filename) {
+  const tmpPath = path.join('/tmp', filename);
+  fs.writeFileSync(tmpPath, buffer);
+  try {
+    // First pass: detect language using whisper-large-v3
+    const detectRes = await groq.audio.transcriptions.create({
+      file: fs.createReadStream(tmpPath),
+      model: 'whisper-large-v3',
+      response_format: 'verbose_json',
+    });
+
+    const detectedLang = detectRes.language || null;
+    console.log(`[Voicenote] Detected language: ${detectedLang}`);
+
+    // For Urdu/Hindi/mixed Pakistani speech — use whisper-large-v3 with explicit ur hint
+    // For English — whisper-large-v3-turbo is faster and accurate
+    // For anything else — use what was detected
+    let finalText = detectRes.text || null;
+    let finalSegments = detectRes.segments || [];
+
+    const isUrduLike = detectedLang && ['ur', 'hi', 'pa', 'arb', 'ar'].includes(detectedLang);
+
+    if (isUrduLike) {
+      // Re-transcribe with explicit Urdu hint for better accuracy
+      fs.writeFileSync(tmpPath, buffer); // rewrite since stream was consumed
+      const urduRes = await groq.audio.transcriptions.create({
+        file: fs.createReadStream(tmpPath),
+        model: 'whisper-large-v3',
+        response_format: 'verbose_json',
+        language: 'ur',
+      });
+      finalText = urduRes.text || finalText;
+      finalSegments = urduRes.segments || finalSegments;
+      console.log(`[Voicenote] Re-transcribed with Urdu hint`);
+    }
+
+    return { text: finalText, segments: finalSegments, language: detectedLang };
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch(e) {}
+  }
+}
+
+async function analyzeVoiceNote(transcript, segments) {
   if (!transcript||!transcript.trim()) return null;
   const wordCount = transcript.trim().split(/\s+/).length;
   const bulletCount = wordCount<50 ? 2 : wordCount<150 ? 3 : 5;
@@ -234,7 +279,7 @@ RULES:
 - If something was truly unclear, say "• [unclear section]"
 - Do not make up content`;
   } else {
-   systemPrompt = `You are summarizing a voice note transcript from a Pakistani WhatsApp group.
+    systemPrompt = `You are summarizing a voice note transcript from a Pakistani WhatsApp group.
 The transcript may be in English, Urdu, Roman Urdu, a mix of all three, or even just random sounds/words with no clear language.
 You are deeply familiar with Pakistani internet culture, viral memes, slang, and trending phrases.
 For example:
@@ -293,9 +338,7 @@ function hasException(chatId,senderId) {
 }
 
 function isMutedCheck(chatId,senderId) {
-  // individually muted — no exceptions apply
   if (isPersonMuted(chatId,senderId)) return true;
-  // group muted — check exception
   if (isGroupMuted(chatId)&&!hasException(chatId,senderId)) return true;
   return false;
 }
@@ -353,28 +396,29 @@ async function startBot() {
   });
 
   sock.ev.on('creds.update',saveCreds);
+
   sock.ev.on('group-participants.update', async (update) => {
     try {
       const { id, participants, action } = update;
       const botJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
       if (action === 'add' && participants.includes(botJid)) {
         await sock.sendMessage(id, {
-         text: `👋 *Hey everyone!* Thanks for adding me!\n\n` +
-  `I'm a smart group assistant. You can call me as CatBot 🐱. Here's what I can do:\n\n` +
-  `📋 */summarize* — summarize recent messages\n` +
-  `📊 */stats* — see who's been most active\n` +
-  `🔍 */find @person keyword* — search someone's messages\n` +
-  `🎙️ */voicenote* — reply to a voice note for a summary in group\n` +
-  `🌐 */english @person 5* — translate messages to English in group\n` +
-  `🔥 */roast @person* — roast someone in group😈\n` +
-  `🤖 */ask question* — ask me anything\n` +
-  `⏰ */remind 1hr 30min do homework* — set a reminder\n\n` +
-  `💡 *Tip:* Add */here* before any command to get the result in the group instead of DM.\n` +
-  `Example: */here summarize 20*\n\n` +
-  `🔇 *Mute Access:* Trusted members can use */mute* and */unmute* to restrict bot access for specific people or the whole group. Send *Mute Access* to my DM to request it.\n\n` +
-  `📩 *Complaints?* Send *Complain* to my DM and the admin will look into it.\n\n` +
-  `Type */help* to see all commands with full details.\n` +
-  `💡 Send *Activate* to my DM first to receive results privately.`
+          text: `👋 *Hey everyone!* Thanks for adding me!\n\n` +
+            `I'm a smart group assistant. You can call me as CatBot 🐱. Here's what I can do:\n\n` +
+            `📋 */summarize* — summarize recent messages\n` +
+            `📊 */stats* — see who's been most active\n` +
+            `🔍 */find @person keyword* — search someone's messages\n` +
+            `🎙️ */voicenote* — reply to a voice note for a summary in group\n` +
+            `🌐 */english @person 5* — translate messages to English in group\n` +
+            `🔥 */roast @person* — roast someone in group😈\n` +
+            `🤖 */ask question* — ask me anything\n` +
+            `⏰ */remind 1hr 30min do homework* — set a reminder\n\n` +
+            `💡 *Tip:* Add */here* before any command to get the result in the group instead of DM.\n` +
+            `Example: */here summarize 20*\n\n` +
+            `🔇 *Mute Access:* Trusted members can use */mute* and */unmute* to restrict bot access for specific people or the whole group. Send *Mute Access* to my DM to request it.\n\n` +
+            `📩 *Complaints?* Send *Complain* to my DM and the admin will look into it.\n\n` +
+            `Type */help* to see all commands with full details.\n` +
+            `💡 Send *Activate* to my DM first to receive results privately.`
         });
       }
     } catch (e) {
@@ -416,7 +460,6 @@ async function startBot() {
       if (isDM&&msg.key.fromMe) {
         const trimmed = text.trim();
 
-        // Yes/No to mute access request
         if ((trimmed==='Yes'||trimmed==='No')&&quotedParticipant) {
           const targetJid = quotedParticipant.endsWith('@lid')
             ? (getActivatedJid(quotedParticipant)||quotedParticipant)
@@ -430,7 +473,6 @@ async function startBot() {
           return;
         }
 
-        // Resolved/Complain not valid
         if ((trimmed==='Resolved'||trimmed.toLowerCase()==='complain not valid')&&quotedParticipant) {
           const targetJid = quotedParticipant.endsWith('@lid')
             ? (getActivatedJid(quotedParticipant)||quotedParticipant)
@@ -443,13 +485,11 @@ async function startBot() {
           return;
         }
 
-        // /Mute Access Ended
         if (trimmed==='/Mute Access Ended') {
           const targetJid = chat;
           db.prepare('DELETE FROM mute_access WHERE real_jid=?').run(targetJid);
           db.prepare('DELETE FROM muted_groups WHERE muted_by=?').run(targetJid);
           db.prepare('DELETE FROM muted_persons WHERE muted_by=?').run(targetJid);
-          // clear exceptions from groups this person muted
           const mutedGroupRows = db.prepare('SELECT chat_id FROM muted_groups WHERE muted_by=?').all(targetJid);
           for (const row of mutedGroupRows) {
             db.prepare('DELETE FROM mute_exceptions WHERE chat_id=?').run(row.chat_id);
@@ -514,12 +554,13 @@ async function startBot() {
         }
         return;
       }
-    // store group messages
-if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
-  const cleanText = await resolveJidsInText(text, sock);
-  insertMsg.run(chat,senderId,senderName,cleanText,timestamp);
-  console.log(`[${chat}] ${senderName}: ${cleanText}`);
-}
+
+      // store group messages
+      if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
+        const cleanText = await resolveJidsInText(text, sock);
+        insertMsg.run(chat,senderId,senderName,cleanText,timestamp);
+        console.log(`[${chat}] ${senderName}: ${cleanText}`);
+      }
 
       const trimmedText = text.trim();
       if (!trimmedText.startsWith('/')) return;
@@ -539,7 +580,6 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
         cmd = '/'+effectiveParts[0].toLowerCase();
       }
 
-      // mute/unmute can't use /here
       if (replyInGroup&&(cmd==='/mute'||cmd==='/unmute')) {
         await sock.sendMessage(chat,{ text:'⚠️ Invalid command. /mute and /unmute cannot be used with /here.' });
         return;
@@ -561,7 +601,6 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
           return;
         }
         if (mentionedJid) {
-          // /mute @person
           if (mentionedJid===lid) {
             await sock.sendMessage(chat,{ text:'⚠️ You cannot mute yourself.' });
             return;
@@ -570,13 +609,11 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
             await sock.sendMessage(chat,{ text:'ℹ️ This person is already individually muted.' });
             return;
           }
-          // remove exception if they had one
           db.prepare('DELETE FROM mute_exceptions WHERE chat_id=? AND sender_id=?').run(chat,mentionedJid);
           db.prepare('INSERT OR REPLACE INTO muted_persons (chat_id,sender_id,muted_by,muted_at) VALUES (?,?,?,?)')
             .run(chat,mentionedJid,senderRealJid||lid,Date.now());
           await sock.sendMessage(chat,{ text:`🔇 Done. That person's bot access has been restricted in this group.` });
         } else {
-          // /mute whole group
           if (isGroupMuted(chat)) {
             await sock.sendMessage(chat,{ text:'ℹ️ Bot is already muted for this group.' });
             return;
@@ -601,11 +638,9 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
           return;
         }
         if (mentionedJid) {
-          // /unmute @person
           const isIndividuallyMuted = isPersonMuted(chat,mentionedJid);
           const groupMuted = isGroupMuted(chat);
           const alreadyHasException = hasException(chat,mentionedJid);
-
           if (!isIndividuallyMuted&&!groupMuted) {
             await sock.sendMessage(chat,{ text:'ℹ️ This person is not muted.' });
             return;
@@ -614,18 +649,12 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
             await sock.sendMessage(chat,{ text:'ℹ️ This person already has an exception from the group mute.' });
             return;
           }
-
-          // remove individual mute
           db.prepare('DELETE FROM muted_persons WHERE chat_id=? AND sender_id=?').run(chat,mentionedJid);
-
-          // if group is muted, add exception
           if (groupMuted) {
             db.prepare('INSERT OR IGNORE INTO mute_exceptions (chat_id,sender_id) VALUES (?,?)').run(chat,mentionedJid);
           }
-
           await sock.sendMessage(chat,{ text:`🔊 Done. That person's bot access has been restored in this group.` });
         } else {
-          // /unmute whole group
           if (!isGroupMuted(chat)) {
             await sock.sendMessage(chat,{ text:'ℹ️ Bot is not muted in this group.' });
             return;
@@ -707,7 +736,8 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
             await sock.sendMessage(chat,{ text:'⚠️ Could not download the voice note. Please try again.' });
             return;
           }
-          const { text:transcript, segments } = await transcribeAudio(buf,'voicenote.ogg');
+          const { text:transcript, segments, language } = await transcribeAudio(buf,'voicenote.ogg');
+          console.log(`[Voicenote] Final transcript (lang: ${language}): ${transcript}`);
           if (!transcript||!transcript.trim()) {
             await sock.sendMessage(chat,{ text:'⚠️ Could not transcribe the voice note. It may be too short, silent, or in an unsupported language.' });
             return;
@@ -816,14 +846,12 @@ if (isGroup&&!msg.key.fromMe&&text&&text.trim()) {
         let roastMentions = [];
 
         if (quotedRoastText&&quotedRoastParticipant) {
-          // roast based on quoted message
           const nameRow = db.prepare('SELECT sender_name FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 1')
             .get(chat,quotedRoastParticipant);
           roastName = nameRow?.sender_name||'this person';
           roastMaterial = `They said: "${quotedRoastText}"`;
           roastMentions = [quotedRoastParticipant];
         } else if (mentionedJid) {
-          // roast based on last 20 messages
           const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20')
             .all(chat,mentionedJid);
           if (!rows||rows.length===0) {
@@ -1077,9 +1105,8 @@ RULES:
         return;
       }
 
-  //remind
+      // /remind
       if (cmd==='/remind') {
-        // collect time args (sec/min/hr tokens) and reminder text separately
         const allArgs = effectiveParts.slice(1);
         const timeTokens = [];
         const textTokens = [];
@@ -1133,6 +1160,7 @@ RULES:
         }
         return;
       }
+
       // unknown command
       await sock.sendMessage(chat,{ text:`⚠️ Unknown command "${cmd}".\n\nType /help to see all available commands.` });
 
