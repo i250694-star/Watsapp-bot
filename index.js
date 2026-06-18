@@ -183,24 +183,46 @@ async function transcribeAudio(buffer,filename) {
 
 async function analyzeVoiceNote(transcript,segments) {
   if (!transcript||!transcript.trim()) return null;
-  const songKeywords = ['chorus','verse','bridge','lyrics'];
-  const hasRepetition = segments&&segments.length>2&&
-    segments.some((s,i)=>i>0&&s.text.trim()===segments[i-1]?.text?.trim());
-  const looksLikeSong = hasRepetition||songKeywords.some(k=>transcript.toLowerCase().includes(k));
-  const wordCount = transcript.split(' ').length;
+  const wordCount = transcript.trim().split(/\s+/).length;
   const bulletCount = wordCount<50 ? 2 : wordCount<150 ? 3 : 5;
-  const avgConfidence = segments&&segments.length>0
+
+  // confidence check for mumbled audio
+  const avgConfidence = segments&&segments.length>2
     ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
   const isMumbled = avgConfidence<-1.0;
+
+  // ask the AI itself to decide if it's a song — much more reliable than keyword matching
+  const classifyRes = await groq.chat.completions.create({
+    messages:[
+      {
+        role:'system',
+        content:`You are a classifier. Given a transcript, decide if it is:
+1. A SONG or NASHEED (has clear rhyming patterns, repeated chorus lines, poetic meter, or is obviously musical lyrics)
+2. NORMAL SPEECH (conversation, message, explanation, question, story — even if it mentions music topics)
+
+IMPORTANT RULES:
+- Just because someone mentions a song, singer, or music topic does NOT make it a song
+- Just because there are a few repeated words does NOT make it a song
+- Only classify as SONG if the transcript itself reads like actual song lyrics with rhyme/meter/chorus
+- Reply with ONLY one word: SONG or SPEECH`
+      },
+      { role:'user', content:`Transcript:\n${transcript}` }
+    ],
+    model:'llama-3.3-70b-versatile',
+  });
+
+  const classification = classifyRes.choices[0].message.content.trim().toUpperCase();
+  const looksLikeSong = classification.includes('SONG');
+
   let systemPrompt;
   if (looksLikeSong) {
-    systemPrompt = `You are analyzing a voice note that appears to contain a song or music.
+    systemPrompt = `You are analyzing a voice note that contains a song or nasheed.
 RULES:
 - First line MUST be: "🎵 This appears to be a song/nasheed"
 - Then write ${bulletCount} bullet points starting with "• "
 - Mention the language
 - Describe the theme or mood
-- Mention any artist or song name if recognizable
+- Mention artist or song name if recognizable
 - Write in English
 - Do not reproduce full lyrics`;
   } else if (isMumbled) {
@@ -212,14 +234,16 @@ RULES:
 - If something was truly unclear, say "• [unclear section]"
 - Do not make up content`;
   } else {
-    systemPrompt = `You are summarizing a voice note transcript.
+    systemPrompt = `You are summarizing a voice note transcript. The voice note is in a Pakistani WhatsApp group so may be in Urdu, Roman Urdu, or English.
 RULES:
 - Write exactly ${bulletCount} bullet points starting with "• "
 - Cover all important points
-- Write in English even if in Urdu or Roman Urdu
-- Be concise
-- Do not add anything not in the transcript`;
+- Write in English even if the voice note is in Urdu or Roman Urdu
+- Be concise and natural
+- Do not add anything not in the transcript
+- Do not say "the speaker said" — just summarize the content directly`;
   }
+
   const summaryRes = await groq.chat.completions.create({
     messages:[
       { role:'system', content:systemPrompt },
