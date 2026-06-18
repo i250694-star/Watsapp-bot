@@ -234,14 +234,23 @@ RULES:
 - If something was truly unclear, say "• [unclear section]"
 - Do not make up content`;
   } else {
-    systemPrompt = `You are summarizing a voice note transcript from a Pakistani WhatsApp group.
+   systemPrompt = `You are summarizing a voice note transcript from a Pakistani WhatsApp group.
 The transcript may be in English, Urdu, Roman Urdu, a mix of all three, or even just random sounds/words with no clear language.
+You are deeply familiar with Pakistani internet culture, viral memes, slang, and trending phrases.
+For example:
+- "kis color ki chadi pehne ho" is a famous Pakistani meme/prank phrase, not a genuine question about clothing
+- "chaha wasta ge" is a viral Pakistani phrase meaning someone is trying to use connections/influence to get something done, often said sarcastically
+- Treat such phrases as meme references or jokes, not literal statements
+- If something sounds like a viral Pakistani phrase or meme, identify it as such
 
 RULES:
 - Write exactly ${bulletCount} bullet points starting with "• "
 - Write in English
 - If the content is clear speech, summarize the actual meaning
-- If it's a mix of languages, still summarize the overall meaning in English
+- Keep important words, names, places, and phrases exactly as spoken — do not translate or replace them with generic descriptions
+- For example if someone says "yaar kal match tha bohat maza aya" write "• Yaar kal match tha — bohat maza aya" not "• Speaker enjoyed an event yesterday"
+- If it's a mix of languages, keep the key words in their original language and write the rest in English
+- Never replace specific words with vague summaries — the actual words said are more valuable than a generic translation
 - If it's counting, listing things, or testing audio (like "1 2 3" or "hello hello"), say exactly that simply — e.g. "• Speaker appears to be counting or testing the microphone"
 - If the words don't belong to any language or make no clear sense, describe what you hear — e.g. "• Speaker is making sounds or saying random words with no clear meaning"
 - Never invent meaning that isn't there
