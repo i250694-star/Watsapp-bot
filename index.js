@@ -28,6 +28,22 @@ db.exec(`
     real_jid TEXT,
     activated_at INTEGER
   );
+  CREATE TABLE IF NOT EXISTS mute_access (
+    real_jid TEXT PRIMARY KEY,
+    granted_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS muted_groups (
+    chat_id TEXT PRIMARY KEY,
+    muted_by TEXT,
+    muted_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS muted_persons (
+    chat_id TEXT,
+    sender_id TEXT,
+    muted_by TEXT,
+    muted_at INTEGER,
+    PRIMARY KEY (chat_id, sender_id)
+  );
 `);
 
 const insertMsg = db.prepare(`
@@ -36,6 +52,13 @@ const insertMsg = db.prepare(`
 `);
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+
+// in-memory DM conversation state
+// { 'real_jid': { flow: 'mute_access'|'complain', step: 'awaiting_reason'|'awaiting_complain', msgId: '...' } }
+const dmState = {};
+
+// owner keywords for identity
+const ownerKeywords = ['who created you','who made you','who is your owner','who owns you','who built you','your creator','your owner','who are you made by','made by who','created by who'];
 
 function getText(msg) {
   if (!msg.message) return '';
@@ -142,8 +165,7 @@ async function analyzeVoiceNote(transcript,segments) {
   const wordCount = transcript.split(' ').length;
   const bulletCount = wordCount<50 ? 2 : wordCount<150 ? 3 : 5;
   const avgConfidence = segments&&segments.length>0
-    ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length
-    : 0;
+    ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
   const isMumbled = avgConfidence<-1.0;
   let systemPrompt;
   if (looksLikeSong) {
@@ -151,25 +173,25 @@ async function analyzeVoiceNote(transcript,segments) {
 RULES:
 - First line MUST be: "🎵 This appears to be a song/nasheed"
 - Then write ${bulletCount} bullet points starting with "• "
-- Mention the language (Urdu/Hindi/English etc)
-- Describe the theme or mood of the song
-- Mention any artist or song name if you can recognize it
+- Mention the language
+- Describe the theme or mood
+- Mention any artist or song name if recognizable
 - Write in English
-- Do not reproduce full lyrics, just describe the content`;
+- Do not reproduce full lyrics`;
   } else if (isMumbled) {
     systemPrompt = `You are analyzing a voice note that has unclear or mumbled audio.
 RULES:
 - First line MUST be: "⚠️ Audio was unclear in parts, best effort summary:"
-- Write ${bulletCount} bullet points starting with "• " based on what could be understood
-- Write in English even if content is in Urdu or Roman Urdu
-- If something was truly unclear, say "• [unclear section]" for that point
-- Do not make up content that wasn't in the transcript`;
+- Write ${bulletCount} bullet points starting with "• "
+- Write in English
+- If something was truly unclear, say "• [unclear section]"
+- Do not make up content`;
   } else {
     systemPrompt = `You are summarizing a voice note transcript.
 RULES:
 - Write exactly ${bulletCount} bullet points starting with "• "
-- Cover all important points mentioned
-- Write in English even if transcript is in Urdu or Roman Urdu
+- Cover all important points
+- Write in English even if in Urdu or Roman Urdu
 - Be concise
 - Do not add anything not in the transcript`;
   }
@@ -190,12 +212,23 @@ function getActivatedJid(lid) {
   return row?.real_jid||null;
 }
 
+function hasMuteAccess(realJid) {
+  if (!realJid) return false;
+  const row = db.prepare('SELECT real_jid FROM mute_access WHERE real_jid=?').get(realJid);
+  return !!row;
+}
+
+function isGroupMuted(chatId) {
+  return !!db.prepare('SELECT chat_id FROM muted_groups WHERE chat_id=?').get(chatId);
+}
+
+function isPersonMuted(chatId,senderId) {
+  return !!db.prepare('SELECT sender_id FROM muted_persons WHERE chat_id=? AND sender_id=?').get(chatId,senderId);
+}
+
 async function deliver(sock,lid,senderName,chat,text,replyInGroup) {
   if (replyInGroup) {
-    await sock.sendMessage(chat,{
-      text:`@${senderName}\n\n${text}`,
-      mentions:[lid]
-    });
+    await sock.sendMessage(chat,{ text:`@${senderName}\n\n${text}`, mentions:[lid] });
     return true;
   }
   return await sendDM(sock,lid,senderName,chat,text);
@@ -211,9 +244,7 @@ async function sendDM(sock,lid,senderName,chat,text) {
       });
       return false;
     }
-    console.log(`[sendDM] Sending to: ${realJid}`);
     await sock.sendMessage(realJid,{ text });
-    console.log(`[sendDM] ✅ Sent to: ${realJid}`);
     return true;
   } catch(err) {
     console.error('❌ sendDM failed:',err?.message||err);
@@ -236,10 +267,7 @@ async function startBot() {
 
   sock.ev.on('connection.update',(update)=>{
     const { connection,lastDisconnect,qr } = update;
-    if (qr) {
-      console.log('Scan QR:');
-      qrcode.generate(qr,{ small:true });
-    }
+    if (qr) { console.log('Scan QR:'); qrcode.generate(qr,{ small:true }); }
     if (connection==='close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = code!==DisconnectReason.loggedOut;
@@ -270,40 +298,135 @@ async function startBot() {
       const timestamp = Number(msg.messageTimestamp);
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0]||null;
       const lid = isGroup ? (msg.key.participant||senderId) : chat;
+      const quotedMsgId = msg.message.extendedTextMessage?.contextInfo?.stanzaId||null;
+      const quotedParticipant = msg.message.extendedTextMessage?.contextInfo?.participant||null;
 
-      // auto-map @lid -> real JID from context
+      // auto-map @lid -> real JID
       if (isGroup&&msg.key.participant) {
         const currentLid = msg.key.participant;
         const actualJid = msg.message?.extendedTextMessage?.contextInfo?.participant;
         if (actualJid&&currentLid.endsWith('@lid')&&actualJid.endsWith('@s.whatsapp.net')) {
           db.prepare('INSERT OR IGNORE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(currentLid,actualJid,Date.now());
-          console.log(`[LID-map] Mapped ${currentLid} -> ${actualJid}`);
         }
       }
 
-      // handle DM activate
-      if (isDM&&!msg.key.fromMe) {
-        if (text.trim().toLowerCase()==='activate') {
-          const realJid = msg.key.remoteJidAlt||chat;
-          const botJid = sock.user?.id ? sock.user.id.split(':')[0]+'@s.whatsapp.net' : null;
-          if (botJid&&realJid.split('@')[0]===botJid.split('@')[0]) {
-            console.warn('[Activate] Blocked self-activation');
-            return;
+      // ─── ADMIN ACTIONS (fromMe in DM) ────────────────────────────────────────
+      if (isDM&&msg.key.fromMe) {
+        const trimmed = text.trim();
+
+        // Admin replies Yes/No to a mute access request
+        if ((trimmed==='Yes'||trimmed==='No')&&quotedParticipant) {
+          const targetJid = quotedParticipant.endsWith('@lid')
+            ? (getActivatedJid(quotedParticipant)||quotedParticipant)
+            : quotedParticipant;
+          if (trimmed==='Yes') {
+            db.prepare('INSERT OR REPLACE INTO mute_access (real_jid,granted_at) VALUES (?,?)').run(targetJid,Date.now());
+            await sock.sendMessage(targetJid,{ text:'✅ Mute access granted! You can now use /mute and /unmute commands in groups.' });
+            console.log(`[MuteAccess] Granted to ${targetJid}`);
+          } else {
+            await sock.sendMessage(targetJid,{ text:'❌ Your mute access request was denied by the admin.' });
+            console.log(`[MuteAccess] Denied for ${targetJid}`);
           }
+          return;
+        }
+
+        // Admin replies Resolved/Complain not valid to a complaint
+        if ((trimmed==='Resolved'||trimmed.toLowerCase()==='complain not valid')&&quotedParticipant) {
+          const targetJid = quotedParticipant.endsWith('@lid')
+            ? (getActivatedJid(quotedParticipant)||quotedParticipant)
+            : quotedParticipant;
+          if (trimmed==='Resolved') {
+            await sock.sendMessage(targetJid,{ text:'✅ Your complaint has been reviewed and resolved by the admin.' });
+          } else {
+            await sock.sendMessage(targetJid,{ text:'❌ Your complaint was reviewed and marked as not valid by the admin.' });
+          }
+          return;
+        }
+
+        // Admin ends mute access — /Mute Access Ended sent in someone's DM
+        if (trimmed==='/Mute Access Ended'&&chat!==sock.user?.id) {
+          const targetJid = chat;
+          db.prepare('DELETE FROM mute_access WHERE real_jid=?').run(targetJid);
+          await sock.sendMessage(targetJid,{ text:'⚠️ Your mute access has been ended by the admin. You can no longer use /mute and /unmute commands.' });
+          console.log(`[MuteAccess] Ended for ${targetJid}`);
+          return;
+        }
+
+        return; // don't process other fromMe DM messages
+      }
+
+      // ─── DM FLOWS (not fromMe) ────────────────────────────────────────────────
+      if (isDM&&!msg.key.fromMe) {
+        const trimmed = text.trim();
+        const realJid = msg.key.remoteJidAlt||chat;
+        const state = dmState[realJid];
+
+        // Activate
+        if (trimmed.toLowerCase()==='activate') {
+          const botJid = sock.user?.id ? sock.user.id.split(':')[0]+'@s.whatsapp.net' : null;
+          if (botJid&&realJid.split('@')[0]===botJid.split('@')[0]) return;
           db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
           db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(chat,realJid,Date.now());
-          console.log(`[Activate] ✅ lid=${chat} real_jid=${realJid}`);
           await sock.sendMessage(realJid,{ text:'✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
           return;
         }
+
+        // Mute Access request
+        if (trimmed.toLowerCase()==='mute access') {
+          if (hasMuteAccess(realJid)) {
+            await sock.sendMessage(realJid,{ text:'✅ You already have mute access! You can use /mute and /unmute commands in groups.' });
+            return;
+          }
+          dmState[realJid] = { flow:'mute_access', step:'awaiting_reason' };
+          await sock.sendMessage(realJid,{ text:'Please provide your reason for requesting mute access.' });
+          return;
+        }
+
+        // Complain request
+        if (trimmed.toLowerCase()==='complain') {
+          dmState[realJid] = { flow:'complain', step:'awaiting_complain' };
+          await sock.sendMessage(realJid,{ text:'Please elaborate your complaint here in one message. Admin will look into this soon.' });
+          return;
+        }
+
+        // Handle ongoing DM flow
+        if (state) {
+          if (state.flow==='mute_access'&&state.step==='awaiting_reason') {
+            delete dmState[realJid];
+            // forward to admin (bot's own DM with the requester's JID as context)
+            const adminNotification = `📩 *Mute Access Request*\nFrom: ${senderName} (${realJid})\nReason: ${trimmed}\n\nReply *Yes* or *No* to this message to grant or deny access.`;
+            await sock.sendMessage(realJid,{ text:'Your request has been sent to the admin. You will receive a reply soon.' });
+            // send to bot's own saved messages / admin sees it on bot's phone
+            await sock.sendMessage(realJid,{ text:adminNotification },{ quoted:msg });
+            console.log(`[MuteAccess Request] From ${realJid}: ${trimmed}`);
+            return;
+          }
+
+          if (state.flow==='complain'&&state.step==='awaiting_complain') {
+            delete dmState[realJid];
+            await sock.sendMessage(realJid,{ text:'✅ Your complaint has been submitted. Admin will look into this soon.' });
+            // log complaint — admin sees it on bot's phone as a quoted message
+            console.log(`[Complain] From ${realJid} (${senderName}): ${trimmed}`);
+            return;
+          }
+        }
+
+        // store DM messages
+        if (!trimmed.startsWith('/')) {
+          insertMsg.run(chat,senderId,senderName,text,timestamp);
+        }
+        return;
       }
 
-      // store message
-      if (text&&text.trim()&&!msg.key.fromMe) {
-        insertMsg.run(chat,senderId,senderName,text,timestamp);
-        console.log(`[${chat}] ${senderName}: ${text}`);
+      // ─── GROUP MESSAGES ───────────────────────────────────────────────────────
+      if (isGroup&&!msg.key.fromMe) {
+        // store message
+        if (text&&text.trim()) {
+          insertMsg.run(chat,senderId,senderName,text,timestamp);
+          console.log(`[${chat}] ${senderName}: ${text}`);
+        }
       }
 
       const trimmedText = text.trim();
@@ -322,8 +445,114 @@ async function startBot() {
         }
         replyInGroup = true;
         effectiveParts = parts.slice(1);
-        cmd = '/'+effectiveParts[0].toLowerCase(); // add / back so it matches command checks
+        cmd = '/'+effectiveParts[0].toLowerCase();
       }
+
+      // mute commands can't use /here
+      if (replyInGroup&&(cmd==='/mute'||cmd==='/unmute')) {
+        await sock.sendMessage(chat,{ text:'⚠️ Invalid command. /mute and /unmute cannot be used with /here.' });
+        return;
+      }
+
+      // get real JID of command sender for mute access check
+      const senderRealJid = getActivatedJid(lid);
+
+      // ─── MUTE COMMANDS ────────────────────────────────────────────────────────
+
+      if (cmd==='/mute') {
+        if (!isGroup) {
+          await sock.sendMessage(chat,{ text:'⚠️ /mute only works in group chats.' });
+          return;
+        }
+        if (!hasMuteAccess(senderRealJid)) {
+          await sock.sendMessage(chat,{
+            text:`@${senderName} You don't have mute access. For mute access write *Mute Access* in the DM of this bot number and tell your reason for having this access.`,
+            mentions:[lid]
+          });
+          return;
+        }
+        if (mentionedJid) {
+          // /mute @person — mute specific person
+          if (mentionedJid===lid) {
+            await sock.sendMessage(chat,{ text:'⚠️ You cannot mute yourself.' });
+            return;
+          }
+          const alreadyMuted = isPersonMuted(chat,mentionedJid);
+          if (alreadyMuted) {
+            await sock.sendMessage(chat,{ text:'ℹ️ This person is already muted.' });
+            return;
+          }
+          db.prepare('INSERT OR REPLACE INTO muted_persons (chat_id,sender_id,muted_by,muted_at) VALUES (?,?,?,?)')
+            .run(chat,mentionedJid,senderRealJid||lid,Date.now());
+          await sock.sendMessage(chat,{ text:`🔇 Done. That person's bot access has been restricted in this group.` });
+        } else {
+          // /mute — mute everyone except mute access holders
+          if (isGroupMuted(chat)) {
+            await sock.sendMessage(chat,{ text:'ℹ️ Bot is already muted for this group.' });
+            return;
+          }
+          db.prepare('INSERT OR REPLACE INTO muted_groups (chat_id,muted_by,muted_at) VALUES (?,?,?)')
+            .run(chat,senderRealJid||lid,Date.now());
+          await sock.sendMessage(chat,{ text:`🔇 Bot has been muted for this group. Only mute access holders can use commands.` });
+        }
+        return;
+      }
+
+      if (cmd==='/unmute') {
+        if (!isGroup) {
+          await sock.sendMessage(chat,{ text:'⚠️ /unmute only works in group chats.' });
+          return;
+        }
+        if (!hasMuteAccess(senderRealJid)) {
+          await sock.sendMessage(chat,{
+            text:`@${senderName} You don't have mute access. For mute access write *Mute Access* in the DM of this bot number and tell your reason for having this access.`,
+            mentions:[lid]
+          });
+          return;
+        }
+        if (mentionedJid) {
+          // /unmute @person
+          const isMuted = isPersonMuted(chat,mentionedJid);
+          if (!isMuted) {
+            await sock.sendMessage(chat,{ text:'ℹ️ This person is not muted.' });
+            return;
+          }
+          db.prepare('DELETE FROM muted_persons WHERE chat_id=? AND sender_id=?').run(chat,mentionedJid);
+          await sock.sendMessage(chat,{ text:`🔊 Done. That person's bot access has been restored in this group.` });
+        } else {
+          // /unmute — unmute everyone
+          if (!isGroupMuted(chat)) {
+            await sock.sendMessage(chat,{ text:'ℹ️ Bot is not muted in this group.' });
+            return;
+          }
+          db.prepare('DELETE FROM muted_groups WHERE chat_id=?').run(chat);
+          await sock.sendMessage(chat,{ text:`🔊 Bot has been unmuted. Everyone can use commands again.` });
+        }
+        return;
+      }
+
+      // ─── MUTE CHECK for all other commands ───────────────────────────────────
+      // skip mute check for mute access holders
+      if (!hasMuteAccess(senderRealJid)) {
+        // check if whole group is muted
+        if (isGroupMuted(chat)) {
+          await sock.sendMessage(chat,{
+            text:`@${senderName} 🔇 Your bot access in this group has been restricted by the Mute Access holder. If you have any complaints, write *Complain* in the DM of this bot number.`,
+            mentions:[lid]
+          });
+          return;
+        }
+        // check if this specific person is muted
+        if (isPersonMuted(chat,lid)) {
+          await sock.sendMessage(chat,{
+            text:`@${senderName} 🔇 Your bot access in this group has been restricted by the Mute Access holder. If you have any complaints, write *Complain* in the DM of this bot number.`,
+            mentions:[lid]
+          });
+          return;
+        }
+      }
+
+      // ─── ALL OTHER COMMANDS ───────────────────────────────────────────────────
 
       // /help
       if (cmd==='/help') {
@@ -658,6 +887,12 @@ async function startBot() {
           await sock.sendMessage(chat,{ text:'⚠️ Question is too long. Keep it under 1000 characters.' });
           return;
         }
+        // check for owner/creator questions — no API call needed
+        const qLower = question.toLowerCase();
+        if (ownerKeywords.some(k=>qLower.includes(k))) {
+          await deliver(sock,lid,senderName,chat,`🤖 I am created by Irtaza Ahmad. For contacting him, email him at irtazaad@gmail.com.`,replyInGroup);
+          return;
+        }
         const res = await groq.chat.completions.create({
           messages:[
             { role:'system', content:'You are a helpful assistant in a WhatsApp group. Answer clearly and concisely in plain text. No markdown formatting.' },
@@ -673,6 +908,88 @@ async function startBot() {
         await deliver(sock,lid,senderName,chat,`🤖 ${answer}`,replyInGroup);
         return;
       }
+      // /roast
+if (cmd==='/roast') {
+  if (!isGroup) {
+    await sock.sendMessage(chat,{ text:'⚠️ /roast only works in group chats.' });
+    return;
+  }
+
+  let roastTarget = null;
+  let roastName = null;
+  let roastMaterial = null;
+
+  // check if replying to a message
+  const quotedRoastMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
+  const quotedRoastParticipant = msg.message.extendedTextMessage?.contextInfo?.participant||null;
+  const quotedRoastText = quotedRoastMsg
+    ? (quotedRoastMsg.conversation||quotedRoastMsg.extendedTextMessage?.text||null)
+    : null;
+
+  if (quotedRoastText&&quotedRoastParticipant) {
+    // roast based on quoted message
+    roastTarget = quotedRoastParticipant;
+    // get name from db
+    const nameRow = db.prepare('SELECT sender_name FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 1')
+      .get(chat,quotedRoastParticipant);
+    roastName = nameRow?.sender_name||'this person';
+    roastMaterial = `They said: "${quotedRoastText}"`;
+  } else if (mentionedJid) {
+    // roast based on last 20 messages
+    if (!mentionedJid) {
+      await sock.sendMessage(chat,{ text:'⚠️ Please mention someone to roast.\nExamples:\n/roast @person\nor reply to their message with /roast' });
+      return;
+    }
+    const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20')
+      .all(chat,mentionedJid);
+    if (!rows||rows.length===0) {
+      await sock.sendMessage(chat,{ text:"ℹ️ This person hasn't said enough for me to roast them yet 😂" });
+      return;
+    }
+    rows.reverse();
+    roastName = rows[0]?.sender_name||'this person';
+    roastMaterial = rows.map(r=>r.text).join('\n');
+  } else {
+    await sock.sendMessage(chat,{ text:'⚠️ Please mention someone to roast or reply to their message.\nExamples:\n/roast @person\nor reply to a message with /roast' });
+    return;
+  }
+
+  await sock.sendMessage(chat,{ text:'🔥 Cooking up a roast...' });
+
+  const roastRes = await groq.chat.completions.create({
+    messages:[
+      {
+        role:'system',
+        content:`You are a savage roast master for a Pakistani WhatsApp group. 
+RULES:
+- Start with their name directly e.g. "Usman bhai," or "Arre ${roastName},"
+- Roast must be in a mix of English and Roman Urdu (Hinglish/Urdish style) — natural desi flavor
+- Be extremely personal — reference exactly what they said/wrote
+- Be savage, funny, and witty — not genuinely mean or offensive about appearance/family
+- 4-6 lines maximum
+- End with a killer punchline
+- Do NOT use any hashtags, emojis overload, or formal language
+- Sound like a desi friend roasting another friend at a dhaba`
+      },
+      { role:'user', content:`Roast this person named "${roastName}" based on the following:\n\n${roastMaterial}` }
+    ],
+    model:'llama-3.3-70b-versatile',
+  });
+
+  const roast = roastRes.choices[0].message.content;
+  if (!roast||!roast.trim()) {
+    await sock.sendMessage(chat,{ text:'⚠️ Could not generate roast. Please try again.' });
+    return;
+  }
+
+  if (replyInGroup||true) { // roast always goes in group
+    await sock.sendMessage(chat,{
+      text:`🔥 *Roast incoming:*\n\n${roast}`,
+      mentions:mentionedJid ? [mentionedJid] : (quotedRoastParticipant ? [quotedRoastParticipant] : [])
+    });
+  }
+  return;
+}
 
       // /remind
       if (cmd==='/remind') {
@@ -718,9 +1035,7 @@ async function startBot() {
                 text:`@${senderName} ⏰ Reminder: ${reminderText}`,
                 mentions:[lid]
               });
-            } catch(e) {
-              console.error('Reminder send failed:',e);
-            }
+            } catch(e) { console.error('Reminder send failed:',e); }
           },ms);
         } else {
           const activated = await sendDM(sock,lid,senderName,chat,`⏰ Reminder set! I'll remind you in ${timeArg}: "${reminderText}"`);
@@ -729,9 +1044,7 @@ async function startBot() {
             try {
               const realJid = getActivatedJid(lid);
               if (realJid) await sock.sendMessage(realJid,{ text:`⏰ Reminder: ${reminderText}` });
-            } catch(e) {
-              console.error('Reminder send failed:',e);
-            }
+            } catch(e) { console.error('Reminder send failed:',e); }
           },ms);
         }
         return;
