@@ -346,12 +346,21 @@ async function startBot() {
 
         // Admin ends mute access — /Mute Access Ended sent in someone's DM
         if (trimmed==='/Mute Access Ended'&&chat!==sock.user?.id) {
-          const targetJid = chat;
-          db.prepare('DELETE FROM mute_access WHERE real_jid=?').run(targetJid);
-          await sock.sendMessage(targetJid,{ text:'⚠️ Your mute access has been ended by the admin. You can no longer use /mute and /unmute commands.' });
-          console.log(`[MuteAccess] Ended for ${targetJid}`);
-          return;
-        }
+  const targetJid = chat;
+
+  // remove mute access
+  db.prepare('DELETE FROM mute_access WHERE real_jid=?').run(targetJid);
+
+  // remove all group mutes applied by this person
+  db.prepare('DELETE FROM muted_groups WHERE muted_by=?').run(targetJid);
+
+  // remove all individual person mutes applied by this person
+  db.prepare('DELETE FROM muted_persons WHERE muted_by=?').run(targetJid);
+
+  await sock.sendMessage(targetJid,{ text:'⚠️ Your mute access has been ended by the admin. You can no longer use /mute and /unmute commands. All mutes you applied have been automatically lifted.' });
+  console.log(`[MuteAccess] Ended for ${targetJid} — all their mutes cleared`);
+  return;
+}
 
         return; // don't process other fromMe DM messages
       }
