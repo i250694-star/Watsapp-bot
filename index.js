@@ -742,12 +742,14 @@ async function startBot() {
             await sock.sendMessage(chat,{ text:'⚠️ Could not transcribe the voice note. It may be too short, silent, or in an unsupported language.' });
             return;
           }
-          const summary = await analyzeVoiceNote(transcript,segments);
-          if (!summary) {
-            await sock.sendMessage(chat,{ text:'⚠️ Could not analyze the voice note. Please try again.' });
-            return;
-          }
-          await sock.sendMessage(chat,{ text:`🎙️ Voice note summary:\n\n${summary}` });
+          // Check for mumbled/unclear audio using segment confidence
+          const avgConfidence = segments&&segments.length>2
+            ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
+          const isMumbled = avgConfidence<-1.0;
+          const prefix = isMumbled
+            ? `🎙️ *Voice note* _(audio was unclear in parts)_:\n\n`
+            : `🎙️ *Voice note:*\n\n`;
+          await sock.sendMessage(chat,{ text:`${prefix}${transcript.trim()}` });
         } catch(e) {
           console.error('Voicenote error:',e);
           await sock.sendMessage(chat,{ text:'⚠️ Failed to process voice note. Please try again.' });
