@@ -742,14 +742,32 @@ async function startBot() {
             await sock.sendMessage(chat,{ text:'⚠️ Could not transcribe the voice note. It may be too short, silent, or in an unsupported language.' });
             return;
           }
+          // If transcript contains Urdu/Arabic script, romanize it
+          const hasUrduScript = /[\u0600-\u06FF]/.test(transcript);
+          let displayText = transcript.trim();
+          if (hasUrduScript) {
+            try {
+              const romanRes = await groq.chat.completions.create({
+                messages:[
+                  { role:'system', content:'You are a transliterator. Convert Urdu/Arabic script text to Roman Urdu the way Pakistanis naturally type in WhatsApp.\nRULES:\n- Do NOT translate to English, only convert the script\n- Keep English words as-is\n- Write naturally e.g. \"kitab pr likha hua tha mera naam\"\n- Output only the romanized text, nothing else' },
+                  { role:'user', content:transcript.trim() }
+                ],
+                model:'llama-3.3-70b-versatile',
+              });
+              displayText = romanRes.choices[0].message.content.trim() || displayText;
+            } catch(e) {
+              console.error('[Voicenote] Romanization failed:', e.message);
+            }
+          }
+
           // Check for mumbled/unclear audio using segment confidence
           const avgConfidence = segments&&segments.length>2
             ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
           const isMumbled = avgConfidence<-1.0;
           const prefix = isMumbled
-            ? `🎙️ *Voice note* _(audio was unclear in parts)_:\n\n`
-            : `🎙️ *Voice note:*\n\n`;
-          await sock.sendMessage(chat,{ text:`${prefix}${transcript.trim()}` });
+            ? `🏙️ *Voice note* _(audio was unclear in parts)_:\n\n`
+            : `🏙️ *Voice note:*\n\n`;
+          await sock.sendMessage(chat,{ text:`${prefix}${displayText}` });
         } catch(e) {
           console.error('Voicenote error:',e);
           await sock.sendMessage(chat,{ text:'⚠️ Failed to process voice note. Please try again.' });
