@@ -765,8 +765,8 @@ async function startBot() {
             ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
           const isMumbled = avgConfidence<-1.0;
           const prefix = isMumbled
-            ? `🏙️ *Voice note* _(audio was unclear in parts)_:\n\n`
-            : `🏙️ *Voice note:*\n\n`;
+            ? `🎙️ *Voice note* _(audio was unclear in parts)_:\n\n`
+            : `🎙️ *Voice note:*\n\n`;
           await sock.sendMessage(chat,{ text:`${prefix}${displayText}` });
         } catch(e) {
           console.error('Voicenote error:',e);
