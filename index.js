@@ -743,7 +743,7 @@ async function startBot() {
             return;
           }
           // If transcript contains Urdu/Arabic script, romanize it
-          const hasUrduScript = /[\u0600-\u06FF]/.test(transcript);
+          const hasUrduScript = /[\u0600-\u06FF\u0900-\u097F]/.test(transcript);
           let displayText = transcript.trim();
           if (hasUrduScript) {
             try {
