@@ -693,7 +693,8 @@ async function startBot() {
             `*/stats 30min* — activity in last 30 minutes\n`+
             `*/stats 1hr 30min* — activity in last 1hr 30min\n`+
             `*/stats @person* — activity of a specific person\n\n`+
-            `*/voicenote* — reply to a voice note to get a smart summary\n\n`+
+            `*/voicenote* — reply to a voice note to get a summary\n`+
+            `*/transcribe* — reply to a voice note to get the raw transcript in Roman Urdu\n\n`+
             `*/english @person 5* — translate last 5 messages of that person to English\n`+
             `*/english* — reply to any message to translate it to English\n\n`+
             `*/roast @person* — roast someone based on their messages\n`+
@@ -708,69 +709,116 @@ async function startBot() {
         return;
       }
 
-      // /voicenote
-      if (cmd==='/voicenote') {
-        if (!isGroup) {
-          await sock.sendMessage(chat,{ text:'⚠️ /voicenote only works in group chats.' });
-          return;
-        }
+      // /transcribe — raw transcript helper (also used by /voicenote)
+      async function getVoiceTranscript(msg, chat, sock) {
         const quoted = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
-        if (!quoted) {
-          await sock.sendMessage(chat,{ text:'⚠️ Please reply to a voice note with /voicenote.\nHow: long press the voice note → Reply → type /voicenote' });
-          return;
-        }
-        const isAudio = quoted.audioMessage||quoted.pttMessage;
-        if (!isAudio) {
-          await sock.sendMessage(chat,{ text:'⚠️ The message you replied to is not a voice note. Please reply to a voice note.' });
-          return;
-        }
-        await sock.sendMessage(chat,{ text:'⏳ Processing voice note, please wait...' });
-        try {
-          const buf = await downloadMediaMessage(
-            { ...msg, message:{ audioMessage:quoted.audioMessage||quoted.pttMessage } },
-            'buffer',
-            {},
-            { logger:P({ level:'silent' }),reuploadRequest:sock.updateMediaMessage }
-          );
-          if (!buf||buf.length===0) {
-            await sock.sendMessage(chat,{ text:'⚠️ Could not download the voice note. Please try again.' });
-            return;
-          }
-          const { text:transcript, segments, language } = await transcribeAudio(buf,'voicenote.ogg');
-          console.log(`[Voicenote] Final transcript (lang: ${language}): ${transcript}`);
-          if (!transcript||!transcript.trim()) {
-            await sock.sendMessage(chat,{ text:'⚠️ Could not transcribe the voice note. It may be too short, silent, or in an unsupported language.' });
-            return;
-          }
-          // If transcript contains Urdu/Arabic script, romanize it
-          const hasUrduScript = /[\u0600-\u06FF\u0900-\u097F]/.test(transcript);
-          let displayText = transcript.trim();
-          if (hasUrduScript) {
-            try {
-              const romanRes = await groq.chat.completions.create({
-                messages:[
-                  { role:'system', content:'You are a transliterator. Convert Urdu/Arabic script text to Roman Urdu the way Pakistanis naturally type in WhatsApp.\nRULES:\n- Do NOT translate to English, only convert the script\n- Keep English words as-is\n- Write naturally e.g. \"kitab pr likha hua tha mera naam\"\n- Output only the romanized text, nothing else' },
-                  { role:'user', content:transcript.trim() }
-                ],
-                model:'llama-3.3-70b-versatile',
-              });
-              displayText = romanRes.choices[0].message.content.trim() || displayText;
-            } catch(e) {
-              console.error('[Voicenote] Romanization failed:', e.message);
-            }
-          }
+        if (!quoted) return { error: '⚠️ Please reply to a voice note.\nHow: long press the voice note → Reply → type the command' };
+        const isAudio = quoted.audioMessage || quoted.pttMessage;
+        if (!isAudio) return { error: '⚠️ The message you replied to is not a voice note. Please reply to a voice note.' };
+        const buf = await downloadMediaMessage(
+          { ...msg, message: { audioMessage: quoted.audioMessage || quoted.pttMessage } },
+          'buffer', {},
+          { logger: P({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+        );
+        if (!buf || buf.length === 0) return { error: '⚠️ Could not download the voice note. Please try again.' };
+        const { text: transcript, segments, language } = await transcribeAudio(buf, 'voicenote.ogg');
+        console.log(`[VN] lang=${language} transcript=${transcript}`);
+        if (!transcript || !transcript.trim()) return { error: '⚠️ Could not transcribe the voice note. It may be too short or silent.' };
 
-          // Check for mumbled/unclear audio using segment confidence
-          const avgConfidence = segments&&segments.length>2
-            ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
-          const isMumbled = avgConfidence<-1.0;
-          const prefix = isMumbled
-            ? `🎙️ *Voice note* _(audio was unclear in parts)_:\n\n`
-            : `🎙️ *Voice note:*\n\n`;
-          await sock.sendMessage(chat,{ text:`${prefix}${displayText}` });
+        // Romanize any non-English script to Pakistani Roman Urdu
+        const hasNonLatinScript = /[^\x00-\x7F]/.test(transcript) && /[\u0600-\u06FF\u0900-\u097F\u0980-\u09FF\u0A00-\u0A7F\u0B00-\u0B7F\u0C00-\u0C7F\u0D00-\u0D7F\u0E00-\u0E7F\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(transcript);
+        let romanized = transcript.trim();
+        if (hasNonLatinScript) {
+          try {
+            const romanRes = await groq.chat.completions.create({
+              messages: [
+                { role: 'system', content: 'You are a transliterator for a Pakistani WhatsApp group. Convert any non-English script (Urdu, Hindi, Arabic, etc.) to Roman Urdu — the casual way Pakistanis type on WhatsApp.\nRULES:\n- Do NOT translate to English, only convert the script to Roman letters\n- Keep English words exactly as they are\n- Write naturally like a Pakistani WhatsApp user e.g. "kitab pr likha hua tha mera naam", "kal market gaya tha yaar"\n- Output only the romanized text, nothing else, no explanation' },
+                { role: 'user', content: transcript.trim() }
+              ],
+              model: 'llama-3.3-70b-versatile',
+            });
+            romanized = romanRes.choices[0].message.content.trim() || romanized;
+          } catch(e) {
+            console.error('[VN] Romanization failed:', e.message);
+          }
+        }
+
+        const avgConfidence = segments && segments.length > 2
+          ? segments.reduce((sum, s) => sum + (s.avg_logprob || 0), 0) / segments.length : 0;
+        const isMumbled = avgConfidence < -1.0;
+
+        return { transcript: romanized, isMumbled };
+      }
+
+      if (cmd === '/transcribe') {
+        if (!isGroup) {
+          await sock.sendMessage(chat, { text: '⚠️ /transcribe only works in group chats.' });
+          return;
+        }
+        await sock.sendMessage(chat, { text: '⏳ Transcribing voice note, please wait...' });
+        try {
+          const result = await getVoiceTranscript(msg, chat, sock);
+          if (result.error) {
+            await sock.sendMessage(chat, { text: result.error });
+            return;
+          }
+          const prefix = result.isMumbled
+            ? `🏙️ *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `🏙️ *Transcript:*\n\n`;
+          await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
-          console.error('Voicenote error:',e);
-          await sock.sendMessage(chat,{ text:'⚠️ Failed to process voice note. Please try again.' });
+          console.error('Transcribe error:', e);
+          await sock.sendMessage(chat, { text: '⚠️ Failed to transcribe voice note. Please try again.' });
+        }
+        return;
+      }
+
+      // /voicenote — transcribes then summarizes to ~1/3 length
+      if (cmd === '/voicenote') {
+        if (!isGroup) {
+          await sock.sendMessage(chat, { text: '⚠️ /voicenote only works in group chats.' });
+          return;
+        }
+        await sock.sendMessage(chat, { text: '⏳ Processing voice note, please wait...' });
+        try {
+          const result = await getVoiceTranscript(msg, chat, sock);
+          if (result.error) {
+            await sock.sendMessage(chat, { text: result.error });
+            return;
+          }
+          const wordCount = result.transcript.split(/\s+/).length;
+          const targetWords = Math.max(10, Math.floor(wordCount / 3));
+          const summaryRes = await groq.chat.completions.create({
+            messages: [
+              {
+                role: 'system',
+                content: `You are summarizing a voice note from a Pakistani WhatsApp group.
+The transcript may be in Roman Urdu, English, or a mix of both.
+RULES:
+- Write a summary that is roughly ${targetWords} words long (about 1/3 of the original)
+- Write in simple Roman Urdu + English mix — the way Pakistanis naturally chat
+- Keep the key meaning, important names, places, and words exactly as said
+- Do NOT be formal — sound like a friend explaining what someone said
+- Do NOT use bullet points — write in natural flowing sentences
+- If the voice note is very short (under 20 words), just clean it up slightly, don't over-summarize
+- Do not add anything that wasn't said`
+              },
+              { role: 'user', content: `Voice note transcript:\n${result.transcript}` }
+            ],
+            model: 'llama-3.3-70b-versatile',
+          });
+          const summary = summaryRes.choices[0].message.content.trim();
+          if (!summary) {
+            await sock.sendMessage(chat, { text: '⚠️ Could not summarize. Please try again.' });
+            return;
+          }
+          const prefix = result.isMumbled
+            ? `🏙️ *Voice note summary* _(audio unclear in parts)_:\n\n`
+            : `🏙️ *Voice note summary:*\n\n`;
+          await sock.sendMessage(chat, { text: `${prefix}${summary}` });
+        } catch(e) {
+          console.error('Voicenote error:', e);
+          await sock.sendMessage(chat, { text: '⚠️ Failed to process voice note. Please try again.' });
         }
         return;
       }
