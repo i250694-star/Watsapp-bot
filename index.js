@@ -49,6 +49,26 @@ db.exec(`
     sender_id TEXT,
     PRIMARY KEY (chat_id, sender_id)
   );
+  CREATE TABLE IF NOT EXISTS known_groups (
+    chat_id TEXT PRIMARY KEY,
+    group_name TEXT,
+    updated_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS scheduled_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scheduler_real_jid TEXT,
+    scheduler_name TEXT,
+    scheduler_number TEXT,
+    target_type TEXT,
+    target_jid TEXT,
+    target_label TEXT,
+    message_text TEXT,
+    send_at INTEGER,
+    status TEXT DEFAULT 'pending',
+    created_at INTEGER,
+    confirm_msg_id TEXT,
+    confirm_chat_jid TEXT
+  );
 `);
 
 const insertMsg = db.prepare(`
@@ -59,6 +79,8 @@ const insertMsg = db.prepare(`
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
 const dmState = {};
+let sockRef = null;
+const scheduledTimers = {}; // id -> timeout handle
 
 const ownerKeywords = ['who created you','who made you','who is your owner','who owns you','who built you','your creator','your owner','who are you made by','made by who','created by who'];
 
@@ -162,52 +184,21 @@ STRICT RULES:
   return res.choices[0].message.content;
 }
 
-// Step 1: Quick language detection from a short sample
-async function detectLanguage(audioBuffer) {
-  const tmpPath = path.join('/tmp', 'lang_detect.ogg');
-  fs.writeFileSync(tmpPath, audioBuffer);
-  try {
-    // Transcribe a first pass with no language hint — just to detect
-    const res = await groq.audio.transcriptions.create({
-      file: fs.createReadStream(tmpPath),
-      model: 'whisper-large-v3',
-      response_format: 'verbose_json',
-    });
-    // Whisper returns detected language in verbose_json
-    return res.language || null;
-  } catch(e) {
-    return null;
-  } finally {
-    try { fs.unlinkSync(tmpPath); } catch(e) {}
-  }
-}
-
-// Step 2: Transcribe with the correct language hint for best accuracy
 async function transcribeAudio(buffer, filename) {
   const tmpPath = path.join('/tmp', filename);
   fs.writeFileSync(tmpPath, buffer);
   try {
-    // First pass: detect language using whisper-large-v3
     const detectRes = await groq.audio.transcriptions.create({
       file: fs.createReadStream(tmpPath),
       model: 'whisper-large-v3',
       response_format: 'verbose_json',
     });
-
     const detectedLang = detectRes.language || null;
-    console.log(`[Voicenote] Detected language: ${detectedLang}`);
-
-    // For Urdu/Hindi/mixed Pakistani speech — use whisper-large-v3 with explicit ur hint
-    // For English — whisper-large-v3-turbo is faster and accurate
-    // For anything else — use what was detected
     let finalText = detectRes.text || null;
     let finalSegments = detectRes.segments || [];
-
     const isUrduLike = detectedLang && ['ur', 'hi', 'pa', 'arb', 'ar'].includes(detectedLang);
-
     if (isUrduLike) {
-      // Re-transcribe with explicit Urdu hint for better accuracy
-      fs.writeFileSync(tmpPath, buffer); // rewrite since stream was consumed
+      fs.writeFileSync(tmpPath, buffer);
       const urduRes = await groq.audio.transcriptions.create({
         file: fs.createReadStream(tmpPath),
         model: 'whisper-large-v3',
@@ -216,101 +207,11 @@ async function transcribeAudio(buffer, filename) {
       });
       finalText = urduRes.text || finalText;
       finalSegments = urduRes.segments || finalSegments;
-      console.log(`[Voicenote] Re-transcribed with Urdu hint`);
     }
-
     return { text: finalText, segments: finalSegments, language: detectedLang };
   } finally {
     try { fs.unlinkSync(tmpPath); } catch(e) {}
   }
-}
-
-async function analyzeVoiceNote(transcript, segments) {
-  if (!transcript||!transcript.trim()) return null;
-  const wordCount = transcript.trim().split(/\s+/).length;
-  const bulletCount = wordCount<50 ? 2 : wordCount<150 ? 3 : 5;
-
-  // confidence check for mumbled audio
-  const avgConfidence = segments&&segments.length>2
-    ? segments.reduce((sum,s)=>sum+(s.avg_logprob||0),0)/segments.length : 0;
-  const isMumbled = avgConfidence<-1.0;
-
-  // ask the AI itself to decide if it's a song
-  const classifyRes = await groq.chat.completions.create({
-    messages:[
-      {
-        role:'system',
-        content:`You are a classifier. Given a transcript, decide if it is:
-1. A SONG or NASHEED (has clear rhyming patterns, repeated chorus lines, poetic meter, or is obviously musical lyrics)
-2. NORMAL SPEECH (conversation, message, explanation, question, story, counting, random sounds — even if it mentions music topics)
-
-IMPORTANT RULES:
-- Just because someone mentions a song, singer, or music topic does NOT make it a song
-- Just because there are a few repeated words does NOT make it a song
-- Counting numbers, testing mic, random sounds = SPEECH
-- Only classify as SONG if the transcript itself reads like actual song lyrics with rhyme/meter/chorus
-- Reply with ONLY one word: SONG or SPEECH`
-      },
-      { role:'user', content:`Transcript:\n${transcript}` }
-    ],
-    model:'llama-3.3-70b-versatile',
-  });
-
-  const classification = classifyRes.choices[0].message.content.trim().toUpperCase();
-  const looksLikeSong = classification.includes('SONG');
-
-  let systemPrompt;
-  if (looksLikeSong) {
-    systemPrompt = `You are analyzing a voice note that contains a song or nasheed.
-RULES:
-- First line MUST be: "🎵 This appears to be a song/nasheed"
-- Then write ${bulletCount} bullet points starting with "• "
-- Mention the language
-- Describe the theme or mood
-- Mention artist or song name if recognizable
-- Write in English
-- Do not reproduce full lyrics`;
-  } else if (isMumbled) {
-    systemPrompt = `You are analyzing a voice note that has unclear or mumbled audio.
-RULES:
-- First line MUST be: "⚠️ Audio was unclear in parts, best effort summary:"
-- Write ${bulletCount} bullet points starting with "• "
-- Write in English
-- If something was truly unclear, say "• [unclear section]"
-- Do not make up content`;
-  } else {
-    systemPrompt = `You are summarizing a voice note transcript from a Pakistani WhatsApp group.
-The transcript may be in English, Urdu, Roman Urdu, a mix of all three, or even just random sounds/words with no clear language.
-You are deeply familiar with Pakistani internet culture, viral memes, slang, and trending phrases.
-For example:
-- "kis color ki chadi pehne ho" is a famous Pakistani meme/prank phrase, not a genuine question about clothing
-- "chaha wasta ge" is a viral Pakistani phrase meaning someone is trying to use connections/influence to get something done, often said sarcastically
-- Treat such phrases as meme references or jokes, not literal statements
-- If something sounds like a viral Pakistani phrase or meme, identify it as such
-
-RULES:
-- Write exactly ${bulletCount} bullet points starting with "• "
-- Write in English
-- If the content is clear speech, summarize the actual meaning
-- Keep important words, names, places, and phrases exactly as spoken — do not translate or replace them with generic descriptions
-- For example if someone says "yaar kal match tha bohat maza aya" write "• Yaar kal match tha — bohat maza aya" not "• Speaker enjoyed an event yesterday"
-- If it's a mix of languages, keep the key words in their original language and write the rest in English
-- Never replace specific words with vague summaries — the actual words said are more valuable than a generic translation
-- If it's counting, listing things, or testing audio (like "1 2 3" or "hello hello"), say exactly that simply — e.g. "• Speaker appears to be counting or testing the microphone"
-- If the words don't belong to any language or make no clear sense, describe what you hear — e.g. "• Speaker is making sounds or saying random words with no clear meaning"
-- Never invent meaning that isn't there
-- Never hallucinate names or context
-- Be honest if the content is unclear or nonsensical`;
-  }
-
-  const summaryRes = await groq.chat.completions.create({
-    messages:[
-      { role:'system', content:systemPrompt },
-      { role:'user', content:`Voice note transcript:\n${transcript}` }
-    ],
-    model:'llama-3.3-70b-versatile',
-  });
-  return summaryRes.choices[0].message.content;
 }
 
 function getActivatedJid(lid) {
@@ -373,6 +274,262 @@ async function sendDM(sock,lid,senderName,chat,text) {
   }
 }
 
+// ─── SCHEDULING HELPERS ───────────────────────────────────────────────────────
+
+const monthNames = {
+  jan:1,january:1, feb:2,february:2, mar:3,march:3, apr:4,april:4,
+  may:5, jun:6,june:6, jul:7,july:7, aug:8,august:8,
+  sep:9,sept:9,september:9, oct:10,october:10, nov:11,november:11, dec:12,december:12
+};
+
+function updateKnownGroup(chatId,groupName) {
+  if (!chatId||!groupName) return;
+  db.prepare('INSERT OR REPLACE INTO known_groups (chat_id,group_name,updated_at) VALUES (?,?,?)')
+    .run(chatId,groupName,Date.now());
+}
+
+async function refreshGroupName(sock,chatId) {
+  try {
+    const meta = await sock.groupMetadata(chatId);
+    if (meta?.subject) updateKnownGroup(chatId,meta.subject);
+    return meta?.subject||null;
+  } catch(e) {
+    return null;
+  }
+}
+
+// parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
+// returns { day, month, year } where year may be null (means "figure out via rolling window")
+function parseDateToken(token) {
+  if (!token) return null;
+  let t = token.toLowerCase().replace(/(\d)(st|nd|rd|th)/,'$1');
+
+  // DD/MM/YY or DD-MM-YY or DD/MM/YYYY or DD-MM-YYYY
+  let m = t.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/);
+  if (m) {
+    const day = parseInt(m[1]);
+    const month = parseInt(m[2]);
+    let year = m[3] ? parseInt(m[3]) : null;
+    if (year!==null&&year<100) year += 2000;
+    if (day<1||day>31||month<1||month>12) return null;
+    return { day, month, year };
+  }
+
+  // DDmonthYYYY or DDmonth (e.g. 25may2026, 25may)
+  m = t.match(/^(\d{1,2})([a-z]+)(\d{2,4})?$/);
+  if (m) {
+    const day = parseInt(m[1]);
+    const monthStr = m[2];
+    const month = monthNames[monthStr];
+    if (!month) return null;
+    let year = m[3] ? parseInt(m[3]) : null;
+    if (year!==null&&year<100) year += 2000;
+    if (day<1||day>31) return null;
+    return { day, month, year };
+  }
+
+  // just a day number e.g. "25"
+  m = t.match(/^(\d{1,2})$/);
+  if (m) {
+    const day = parseInt(m[1]);
+    if (day<1||day>31) return null;
+    return { day, month:null, year:null };
+  }
+
+  return null;
+}
+
+// parse time token like "9:30am", "9am", "09:30", "21:30", "9:30pm"
+function parseTimeToken(token) {
+  if (!token) return null;
+  let t = token.toLowerCase().trim();
+
+  // 12hr with am/pm: 9:30am, 9am, 9:30 pm
+  let m = t.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/);
+  if (m) {
+    let hour = parseInt(m[1]);
+    const minute = m[2]?parseInt(m[2]):0;
+    const ampm = m[3];
+    if (hour<1||hour>12||minute<0||minute>59) return null;
+    if (ampm==='am') { if (hour===12) hour=0; }
+    else { if (hour!==12) hour+=12; }
+    return { hour, minute, hadAmPm:true };
+  }
+
+  // 24hr: 09:30, 21:30, 9:30 (ambiguous - needs am/pm)
+  m = t.match(/^(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const hour = parseInt(m[1]);
+    const minute = parseInt(m[2]);
+    if (hour<0||hour>23||minute<0||minute>59) return null;
+    // if hour > 12, unambiguous 24hr format
+    if (hour>12) return { hour, minute, hadAmPm:true };
+    // ambiguous, needs am/pm
+    return { hour, minute, hadAmPm:false };
+  }
+
+  // just hour, e.g. "9" or "21" - ambiguous if <=12
+  m = t.match(/^(\d{1,2})$/);
+  if (m) {
+    const hour = parseInt(m[1]);
+    if (hour<0||hour>23) return null;
+    if (hour>12) return { hour, minute:0, hadAmPm:true };
+    return { hour, minute:0, hadAmPm:false };
+  }
+
+  return null;
+}
+
+// builds final Date object given parsed date/time parts and "now"
+// returns { date: Date, error: string|null }
+function resolveScheduleDateTime(dateTok, timeTok, now) {
+  const timeParsed = parseTimeToken(timeTok);
+  if (!timeParsed) {
+    return { error: `⚠️ Invalid time format "${timeTok}".\nTwo most common ways: *9:30am* or *21:30*` };
+  }
+  if (!timeParsed.hadAmPm) {
+    return { error: `⚠️ Please specify am or pm for the time "${timeTok}".\nExamples: *9:30am*, *9:30pm*` };
+  }
+
+  let dateParsed = null;
+  if (dateTok) {
+    dateParsed = parseDateToken(dateTok);
+    if (!dateParsed) {
+      return { error: `⚠️ Invalid date format "${dateTok}".\nTwo most common ways: *25-05-2026* or *25 May 2026*` };
+    }
+  }
+
+  const result = new Date(now);
+  result.setSeconds(0,0);
+
+  if (!dateParsed) {
+    // no date given — next upcoming occurrence of this time
+    result.setHours(timeParsed.hour,timeParsed.minute,0,0);
+    if (result.getTime()<=now.getTime()) {
+      result.setDate(result.getDate()+1);
+    }
+    return { date: result };
+  }
+
+  // date given
+  const { day, month, year } = dateParsed;
+
+  if (year!==null) {
+    // explicit year given
+    const candidate = new Date(year, month-1, day, timeParsed.hour, timeParsed.minute, 0, 0);
+    if (isNaN(candidate.getTime())||candidate.getDate()!==day) {
+      return { error: `⚠️ "${dateTok}" is not a valid date.` };
+    }
+    if (candidate.getTime()<=now.getTime()) {
+      return { error: `⚠️ That date and time has already passed.` };
+    }
+    return { date: candidate };
+  }
+
+  // no year — rolling 12 month window from now
+  const windowEnd = new Date(now);
+  windowEnd.setFullYear(windowEnd.getFullYear()+1);
+
+  let targetMonth = month!==null ? month : (now.getMonth()+1);
+  let targetYear = now.getFullYear();
+
+  let candidate = new Date(targetYear, targetMonth-1, day, timeParsed.hour, timeParsed.minute, 0, 0);
+
+  // if month wasn't specified, just use day in current/next month logic
+  if (month===null) {
+    // just a day number, no month — find next occurrence of that day-of-month
+    candidate = new Date(now.getFullYear(), now.getMonth(), day, timeParsed.hour, timeParsed.minute, 0, 0);
+    if (candidate.getDate()!==day) {
+      // invalid for this month (e.g. 31st in a 30-day month) — roll to next valid month
+      candidate = new Date(now.getFullYear(), now.getMonth()+1, day, timeParsed.hour, timeParsed.minute, 0, 0);
+    }
+    while (candidate.getTime()<=now.getTime()||candidate.getDate()!==day) {
+      candidate = new Date(candidate.getFullYear(), candidate.getMonth()+1, day, timeParsed.hour, timeParsed.minute, 0, 0);
+      if (candidate>windowEnd) break;
+    }
+  } else {
+    // month + day given, no year
+    if (candidate.getDate()!==day) {
+      return { error: `⚠️ "${dateTok}" is not a valid date.` };
+    }
+    if (candidate.getTime()<=now.getTime()) {
+      // roll to next year
+      candidate = new Date(targetYear+1, targetMonth-1, day, timeParsed.hour, timeParsed.minute, 0, 0);
+    }
+  }
+
+  if (candidate.getTime()<=now.getTime()) {
+    return { error: `⚠️ That date and time has already passed.` };
+  }
+  if (candidate>windowEnd) {
+    return { error: `⚠️ Date is too far in the future. Maximum is 1 year from today.` };
+  }
+
+  return { date: candidate };
+}
+
+function formatScheduleDate(date) {
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  let hour = date.getHours();
+  const minute = date.getMinutes();
+  const ampm = hour>=12?'pm':'am';
+  let hour12 = hour%12;
+  if (hour12===0) hour12=12;
+  const minStr = minute<10?`0${minute}`:`${minute}`;
+  return `${hour12}:${minStr}${ampm} on ${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`;
+}
+
+async function findGroupMatches(query) {
+  const all = db.prepare('SELECT chat_id,group_name FROM known_groups').all();
+  const qLower = query.toLowerCase();
+  // exact match first
+  const exact = all.filter(g=>g.group_name.toLowerCase()===qLower);
+  if (exact.length>0) return exact;
+  // partial match
+  return all.filter(g=>g.group_name.toLowerCase().includes(qLower));
+}
+
+function scheduleTheSend(sock,row) {
+  const delay = row.send_at - Date.now();
+  if (delay<=0) {
+    executeScheduledSend(sock,row);
+    return;
+  }
+  const handle = setTimeout(()=>executeScheduledSend(sock,row), delay);
+  scheduledTimers[row.id] = handle;
+}
+
+async function executeScheduledSend(sock,row) {
+  try {
+    const current = db.prepare('SELECT * FROM scheduled_messages WHERE id=?').get(row.id);
+    if (!current||current.status!=='pending') return;
+
+    const finalText = `Message from ${current.scheduler_name} (${current.scheduler_number}):\n\n${current.message_text}`;
+    await sock.sendMessage(current.target_jid,{ text:finalText });
+
+    db.prepare('UPDATE scheduled_messages SET status=? WHERE id=?').run('sent',current.id);
+    console.log(`[Schedule] Sent #${current.id} to ${current.target_jid}`);
+
+    // notify scheduler it was sent
+    try {
+      await sock.sendMessage(current.scheduler_real_jid,{ text:`✅ Your scheduled message to ${current.target_label} has been sent.` });
+    } catch(e) {}
+  } catch(err) {
+    console.error('[Schedule] Send failed:',err);
+  }
+  delete scheduledTimers[row.id];
+}
+
+function loadPendingSchedules(sock) {
+  const rows = db.prepare("SELECT * FROM scheduled_messages WHERE status='pending'").all();
+  for (const row of rows) {
+    scheduleTheSend(sock,row);
+  }
+  console.log(`[Schedule] Loaded ${rows.length} pending scheduled messages`);
+}
+
+// ─── BOT START ────────────────────────────────────────────────────────────────
+
 async function startBot() {
   const { state,saveCreds } = await useMultiFileAuthState('auth_info');
   const sock = makeWASocket({
@@ -381,6 +538,7 @@ async function startBot() {
     keepAliveIntervalMs:30000,
     connectTimeoutMs:60000,
   });
+  sockRef = sock;
 
   sock.ev.on('connection.update',(update)=>{
     const { connection,lastDisconnect,qr } = update;
@@ -392,6 +550,7 @@ async function startBot() {
       if (shouldReconnect) startBot();
     } else if (connection==='open') {
       console.log('Connected to WhatsApp!');
+      loadPendingSchedules(sock);
     }
   });
 
@@ -402,21 +561,18 @@ async function startBot() {
       const { id, participants, action } = update;
       const botJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
       if (action === 'add' && participants.includes(botJid)) {
+        await refreshGroupName(sock,id);
         await sock.sendMessage(id, {
           text: `👋 *Hey everyone!* Thanks for adding me!\n\n` +
             `I'm a smart group assistant. You can call me as CatBot 🐱. Here's what I can do:\n\n` +
             `📋 */summarize* — summarize recent messages\n` +
             `📊 */stats* — see who's been most active\n` +
             `🔍 */find @person keyword* — search someone's messages\n` +
-            `🎙️ */voicenote* — reply to a voice note for a summary in group\n` +
-            `🌐 */english @person 5* — translate messages to English in group\n` +
+            `🎙️ */voicenote* — reply to a voice note for a summary\n` +
+            `🌐 */english @person 5* — translate messages to English\n` +
             `🔥 */roast @person* — roast someone in group😈\n` +
-            `🤖 */ask question* — ask me anything\n` +
-            `⏰ */remind 1hr 30min do homework* — set a reminder\n\n` +
-            `💡 *Tip:* Add */here* before any command to get the result in the group instead of DM.\n` +
-            `Example: */here summarize 20*\n\n` +
-            `🔇 *Mute Access:* Trusted members can use */mute* and */unmute* to restrict bot access for specific people or the whole group. Send *Mute Access* to my DM to request it.\n\n` +
-            `📩 *Complaints?* Send *Complain* to my DM and the admin will look into it.\n\n` +
+            `⏰ */schedule* — schedule a message for later\n` +
+            `🤖 */ask question* — ask me anything\n\n` +
             `Type */help* to see all commands with full details.\n` +
             `💡 Send *Activate* to my DM first to receive results privately.`
         });
@@ -445,6 +601,7 @@ async function startBot() {
       const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0]||null;
       const lid = isGroup ? (msg.key.participant||senderId) : chat;
       const quotedParticipant = msg.message.extendedTextMessage?.contextInfo?.participant||null;
+      const quotedStanzaId = msg.message.extendedTextMessage?.contextInfo?.stanzaId||null;
 
       // auto-map @lid -> real JID
       if (isGroup&&msg.key.participant) {
@@ -453,6 +610,15 @@ async function startBot() {
         if (actualJid&&currentLid.endsWith('@lid')&&actualJid.endsWith('@s.whatsapp.net')) {
           db.prepare('INSERT OR IGNORE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(currentLid,actualJid,Date.now());
+        }
+      }
+
+      // refresh group name occasionally on activity (lightweight, only if missing or stale)
+      if (isGroup) {
+        const known = db.prepare('SELECT updated_at FROM known_groups WHERE chat_id=?').get(chat);
+        const staleMs = 24*60*60*1000;
+        if (!known||(Date.now()-known.updated_at)>staleMs) {
+          refreshGroupName(sock,chat).catch(()=>{});
         }
       }
 
@@ -547,12 +713,50 @@ async function startBot() {
             console.log(`[Complain] From ${realJid} (${senderName}): ${trimmed}`);
             return;
           }
+          if (state.flow==='schedule_pick_group') {
+            // user picked a number from group list
+            const num = parseInt(trimmed);
+            if (isNaN(num)||num<1||num>state.matches.length) {
+              await sock.sendMessage(realJid,{ text:`⚠️ Please reply with a valid number between 1 and ${state.matches.length}, or type /cancel to abort.` });
+              return;
+            }
+            if (trimmed.toLowerCase()==='/cancel') {
+              delete dmState[realJid];
+              await sock.sendMessage(realJid,{ text:'❌ Scheduling cancelled.' });
+              return;
+            }
+            const picked = state.matches[num-1];
+            delete dmState[realJid];
+            await finalizeSchedule(sock,{
+              schedulerRealJid:realJid,
+              schedulerName:state.schedulerName,
+              schedulerNumber:realJid.split('@')[0],
+              targetType:'group',
+              targetJid:picked.chat_id,
+              targetLabel:picked.group_name,
+              messageText:state.messageText,
+              sendAt:state.sendAt,
+              confirmChatJid:realJid
+            });
+            return;
+          }
+        }
+
+        if (trimmed.toLowerCase()==='/cancel') {
+          await showCancelList(sock,realJid,realJid);
+          return;
+        }
+
+        // cancel by replying to confirmation message
+        if (trimmed.toLowerCase()==='/cancel'&&quotedStanzaId) {
+          // handled above already, but keep specific stanza cancel logic below
         }
 
         if (!trimmed.startsWith('/')) {
           insertMsg.run(chat,senderId,senderName,text,timestamp);
         }
-        return;
+
+        // fall through to command handling below (DM commands like /schedule work too)
       }
 
       // store group messages
@@ -586,6 +790,188 @@ async function startBot() {
       }
 
       const senderRealJid = getActivatedJid(lid);
+
+      // ─── CANCEL (reply to confirmation message) ────────────────────────────────
+      if (cmd==='/cancel'&&quotedStanzaId) {
+        const row = db.prepare("SELECT * FROM scheduled_messages WHERE confirm_msg_id=? AND status='pending'").get(quotedStanzaId);
+        if (!row) {
+          await sock.sendMessage(chat,{ text:'⚠️ Could not find a matching scheduled message for that confirmation, or it was already sent/cancelled.' });
+          return;
+        }
+        db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
+        if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
+        await sock.sendMessage(chat,{ text:`✅ Scheduled message to ${row.target_label} has been cancelled.` });
+        return;
+      }
+
+      // ─── CANCEL (no reply — show list) ─────────────────────────────────────────
+      if (cmd==='/cancel') {
+        await showCancelList(sock,senderRealJid||lid,chat);
+        return;
+      }
+
+      // ─── handle numeric reply for cancel list (DM only state already handled above) ──
+      if (isDM&&dmState[chat]?.flow==='cancel_pick') {
+        const cstate = dmState[chat];
+        const num = parseInt(trimmedText);
+        if (!isNaN(num)&&num>=1&&num<=cstate.rows.length) {
+          const row = cstate.rows[num-1];
+          db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
+          if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
+          delete dmState[chat];
+          await sock.sendMessage(chat,{ text:`✅ Scheduled message #${num} to ${row.target_label} has been cancelled.` });
+          return;
+        }
+      }
+
+      // ─── /allscheduled ──────────────────────────────────────────────────────────
+      if (cmd==='/allscheduled') {
+        const targetRealJid = senderRealJid||lid;
+        const rows = db.prepare("SELECT * FROM scheduled_messages WHERE scheduler_real_jid=? AND status='pending' ORDER BY send_at ASC").all(targetRealJid);
+        if (!rows||rows.length===0) {
+          await sock.sendMessage(chat,{ text:'ℹ️ You have no pending scheduled messages.' });
+          return;
+        }
+        const lines = rows.map((r,i)=>`${i+1}. To *${r.target_label}* at ${formatScheduleDate(new Date(r.send_at))}\n   "${r.message_text.substring(0,60)}${r.message_text.length>60?'...':''}"`).join('\n\n');
+        await sock.sendMessage(chat,{ text:`📅 *Your scheduled messages:*\n\n${lines}` });
+        return;
+      }
+
+      // ─── /schedule ──────────────────────────────────────────────────────────────
+      if (cmd==='/schedule') {
+        const args = effectiveParts.slice(1);
+        if (args.length<2) {
+          await sock.sendMessage(chat,{ text:'⚠️ Usage:\n/schedule 9:30am message @923001234567\n/schedule 25-05-2026 9:30am message @923001234567\n/schedule 30min message @923001234567 (in DM)\n/schedule 9am message @group (inside a group)\n/schedule 9am message @GroupName (from bot DM)' });
+          return;
+        }
+
+        const fullText = args.join(' ');
+        const targetMatch = fullText.match(/@(\S+)\s*$/);
+        if (!targetMatch) {
+          await sock.sendMessage(chat,{ text:'⚠️ Please specify a target.\nUse @number for a person, @group for this group (inside group only), or @GroupName from bot DM.' });
+          return;
+        }
+        const targetRaw = targetMatch[1];
+        const beforeTarget = fullText.substring(0,targetMatch.index).trim();
+        const beforeParts = beforeTarget.split(/\s+/);
+
+        // try relative time format first (e.g. 30min, 1hr20min20sec broken into tokens)
+        const relTimeTokens = [];
+        let idx = 0;
+        while (idx<beforeParts.length&&beforeParts[idx].match(/^\d+(sec|min|hr)$/)) {
+          relTimeTokens.push(beforeParts[idx]);
+          idx++;
+        }
+
+        let sendAtDate = null;
+        let parseErr = null;
+
+        if (relTimeTokens.length>0) {
+          const parsedRel = parseTimeArgs(relTimeTokens);
+          if (parsedRel.error) {
+            parseErr = parsedRel.error;
+          } else {
+            sendAtDate = new Date(Date.now()+parsedRel.ms);
+          }
+        } else {
+          // absolute date/time format: [date] time message...
+          // try: first token = date (optional), then time token, rest = message
+          let dateTok = null, timeTok = null, msgStartIdx = 0;
+
+          // does token 0 look like a date (not a time)?
+          const looksLikeDate = (tok)=> tok && /^\d{1,2}(st|nd|rd|th)?([\/\-][a-z0-9]+)?([a-z]+)?(\d{2,4})?$/i.test(tok) && !/^(\d{1,2})(:\d{2})?(am|pm)$/i.test(tok);
+
+          if (beforeParts.length>=2 && parseTimeToken(beforeParts[1]) && parseDateToken(beforeParts[0])) {
+            dateTok = beforeParts[0];
+            timeTok = beforeParts[1];
+            msgStartIdx = 2;
+          } else if (beforeParts.length>=1 && parseTimeToken(beforeParts[0])) {
+            timeTok = beforeParts[0];
+            msgStartIdx = 1;
+          } else {
+            parseErr = `⚠️ Could not understand the time/date.\nTwo most common ways:\n*9:30am message @number*\n*25-05-2026 9:30am message @number*`;
+          }
+
+          if (!parseErr) {
+            const resolved = resolveScheduleDateTime(dateTok,timeTok,new Date());
+            if (resolved.error) parseErr = resolved.error;
+            else sendAtDate = resolved.date;
+          }
+
+          if (!parseErr) {
+            beforeParts.splice(0,msgStartIdx); // remove date/time tokens, rest is message
+          }
+        }
+
+        if (parseErr) {
+          await sock.sendMessage(chat,{ text:parseErr });
+          return;
+        }
+
+        const messageText = relTimeTokens.length>0
+          ? beforeParts.slice(relTimeTokens.length).join(' ').trim()
+          : beforeParts.join(' ').trim();
+
+        if (!messageText) {
+          await sock.sendMessage(chat,{ text:'⚠️ Please include a message to schedule.\nExample: /schedule 9:30am Good morning! @923001234567' });
+          return;
+        }
+
+        const schedulerRealJid = senderRealJid||(isDM?(msg.key.remoteJidAlt||chat):lid);
+        const schedulerNumber = (schedulerRealJid||'').split('@')[0];
+
+        // target resolution
+        if (targetRaw==='group') {
+          if (!isGroup) {
+            await sock.sendMessage(chat,{ text:'⚠️ @group can only be used inside a group chat.' });
+            return;
+          }
+          await refreshGroupName(sock,chat);
+          const groupRow = db.prepare('SELECT group_name FROM known_groups WHERE chat_id=?').get(chat);
+          const groupLabel = groupRow?.group_name||'this group';
+          await finalizeSchedule(sock,{
+            schedulerRealJid, schedulerName:senderName, schedulerNumber,
+            targetType:'group', targetJid:chat, targetLabel:groupLabel,
+            messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
+          });
+          return;
+        }
+
+        if (/^\d{7,15}$/.test(targetRaw)) {
+          // it's a phone number
+          const targetJid = `${targetRaw}@s.whatsapp.net`;
+          await finalizeSchedule(sock,{
+            schedulerRealJid, schedulerName:senderName, schedulerNumber,
+            targetType:'person', targetJid, targetLabel:targetRaw,
+            messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
+          });
+          return;
+        }
+
+        // otherwise treat as a group name lookup (from DM)
+        if (!isDM) {
+          await sock.sendMessage(chat,{ text:'⚠️ Inside a group, you can only schedule to @group or a person\'s @number, not another group by name.' });
+          return;
+        }
+        const matches = await findGroupMatches(targetRaw);
+        if (matches.length===0) {
+          await sock.sendMessage(chat,{ text:`⚠️ No group found matching "${targetRaw}". Make sure the bot is a member of that group.` });
+          return;
+        }
+        if (matches.length===1) {
+          await finalizeSchedule(sock,{
+            schedulerRealJid, schedulerName:senderName, schedulerNumber,
+            targetType:'group', targetJid:matches[0].chat_id, targetLabel:matches[0].group_name,
+            messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
+          });
+          return;
+        }
+        // multiple matches — show list
+        dmState[chat] = { flow:'schedule_pick_group', matches, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
+        const listText = matches.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
+        await sock.sendMessage(chat,{ text:`Found multiple groups matching "${targetRaw}":\n\n${listText}\n\nReply with the number of the group, or /cancel to abort.` });
+        return;
+      }
 
       // ─── MUTE COMMANDS ────────────────────────────────────────────────────────
       if (cmd==='/mute') {
@@ -685,31 +1071,32 @@ async function startBot() {
           text:`🤖 *Available Commands:*\n\n`+
             `*/summarize* — summarize messages since your last summary\n`+
             `*/summarize 20* — summarize last 20 messages\n`+
-            `*/summarize @person* — summarize that person's messages since your last summary\n`+
+            `*/summarize @person* — summarize that person's messages\n`+
             `*/summarize @person 20* — summarize that person's last 20 messages\n\n`+
             `*/find @person 10* — show last 10 messages from that person\n`+
             `*/find @person keyword* — find messages containing a keyword\n\n`+
             `*/stats* — message activity in last 24 hours\n`+
-            `*/stats 30min* — activity in last 30 minutes\n`+
-            `*/stats 1hr 30min* — activity in last 1hr 30min\n`+
             `*/stats @person* — activity of a specific person\n\n`+
             `*/voicenote* — reply to a voice note to get a summary\n`+
-            `*/transcribe* — reply to a voice note to get the raw transcript in Roman Urdu\n\n`+
-            `*/english @person 5* — translate last 5 messages of that person to English\n`+
-            `*/english* — reply to any message to translate it to English\n\n`+
+            `*/transcribe* — reply to a voice note for raw transcript\n\n`+
+            `*/english @person 5* — translate messages to English\n`+
+            `*/english* — reply to a message to translate it\n\n`+
             `*/roast @person* — roast someone based on their messages\n`+
-            `*/roast* — reply to any message to roast based on that message\n\n`+
+            `*/roast* — reply to a message to roast based on it\n\n`+
             `*/ask question* — ask AI anything\n\n`+
             `*/remind 10min do homework* — get a reminder\n\n`+
-            `*Time formats:* 30sec, 10min, 2hr, or combined: 1hr 30min 20sec\n\n`+
-            `💡 *Tip:* Add */here* before any command to get the result in this group instead of DM.\n`+
-            `Example: */here summarize 20*\n\n`+
+            `*/schedule 9:30am message @923001234567* — schedule a message\n`+
+            `*/schedule 25-05-2026 9:30am message @923001234567* — schedule for a date\n`+
+            `*/schedule 9am message @group* — schedule to this group (inside group)\n`+
+            `*/allscheduled* — see your pending scheduled messages\n`+
+            `*/cancel* — cancel a scheduled message (reply to confirmation or pick from list)\n\n`+
+            `💡 *Tip:* Add */here* before any command to get the result in this group instead of DM.\n\n`+
             `💡 *To receive results privately, send* *Activate* *to this bot's DM first.*`
         });
         return;
       }
 
-      // /transcribe — raw transcript helper (also used by /voicenote)
+      // /transcribe helper
       async function getVoiceTranscript(msg, chat, sock) {
         const quoted = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
         if (!quoted) return { error: '⚠️ Please reply to a voice note.\nHow: long press the voice note → Reply → type the command' };
@@ -722,25 +1109,21 @@ async function startBot() {
         );
         if (!buf || buf.length === 0) return { error: '⚠️ Could not download the voice note. Please try again.' };
         const { text: transcript, segments, language } = await transcribeAudio(buf, 'voicenote.ogg');
-        console.log(`[VN] lang=${language} transcript=${transcript}`);
         if (!transcript || !transcript.trim()) return { error: '⚠️ Could not transcribe the voice note. It may be too short or silent.' };
 
-        // Romanize any non-English script to Pakistani Roman Urdu
         const hasNonLatinScript = /[^\x00-\x7F]/.test(transcript) && /[\u0600-\u06FF\u0900-\u097F\u0980-\u09FF\u0A00-\u0A7F\u0B00-\u0B7F\u0C00-\u0C7F\u0D00-\u0D7F\u0E00-\u0E7F\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(transcript);
         let romanized = transcript.trim();
         if (hasNonLatinScript) {
           try {
             const romanRes = await groq.chat.completions.create({
               messages: [
-                { role: 'system', content: 'You are a transliterator for a Pakistani WhatsApp group. Convert any non-English script (Urdu, Hindi, Arabic, Pashto, etc.) to Roman letters — the casual way Pakistanis type on WhatsApp.\nSTRICT RULES:\n- Do NOT translate anything to English\n- ENGLISH WORDS MUST REMAIN EXACTLY AS THEY ARE — do not touch, transliterate, or change any word that is already in English\n- Only convert words that are in non-Latin script (Urdu, Hindi, Arabic script etc.) to Roman letters\n- Write the non-English words naturally like a Pakistani WhatsApp user e.g. "kitab pr likha hua tha", "kal market gaya tha yaar"\n- Output only the result, no explanation' },
+                { role: 'system', content: 'You are a transliterator for a Pakistani WhatsApp group. Convert any non-English script to Roman letters — the casual way Pakistanis type on WhatsApp.\nSTRICT RULES:\n- Do NOT translate anything to English\n- ENGLISH WORDS MUST REMAIN EXACTLY AS THEY ARE\n- Only convert non-Latin script words to Roman letters\n- Write naturally e.g. "kitab pr likha hua tha"\n- Output only the result, no explanation' },
                 { role: 'user', content: transcript.trim() }
               ],
               model: 'llama-3.3-70b-versatile',
             });
             romanized = romanRes.choices[0].message.content.trim() || romanized;
-          } catch(e) {
-            console.error('[VN] Romanization failed:', e.message);
-          }
+          } catch(e) {}
         }
 
         const avgConfidence = segments && segments.length > 2
@@ -773,7 +1156,6 @@ async function startBot() {
         return;
       }
 
-      // /voicenote — transcribes then summarizes to ~1/3 length
       if (cmd === '/voicenote') {
         if (!isGroup) {
           await sock.sendMessage(chat, { text: '⚠️ /voicenote only works in group chats.' });
@@ -796,11 +1178,11 @@ async function startBot() {
 The transcript may be in Roman Urdu, English, or a mix of both.
 RULES:
 - Write a summary that is roughly ${targetWords} words long (about 1/3 of the original)
-- Write in simple Roman Urdu + English mix — the way Pakistanis naturally chat
-- Keep the key meaning, important names, places, and words exactly as said
+- Write in simple Roman Urdu + English mix
+- Keep key meaning, names, places, and words exactly as said
 - Do NOT be formal — sound like a friend explaining what someone said
 - Do NOT use bullet points — write in natural flowing sentences
-- If the voice note is very short (under 20 words), just clean it up slightly, don't over-summarize
+- If under 20 words, just clean up slightly, don't over-summarize
 - Do not add anything that wasn't said`
               },
               { role: 'user', content: `Voice note transcript:\n${result.transcript}` }
@@ -937,36 +1319,32 @@ RULES:
 
         await sock.sendMessage(chat,{ text:'🔥 Cooking up a roast...' });
 
-const roastRes = await groq.chat.completions.create({
-  messages:[
-    {
-      role:'system',
-      content:`You are the savage, ruthless roast master in a Pakistani WhatsApp friend group — think of the friend who always has the best comeback and isn't afraid to go personal.
+        const roastRes = await groq.chat.completions.create({
+          messages:[
+            {
+              role:'system',
+              content:`You are the savage, ruthless roast master in a Pakistani WhatsApp friend group — think of the friend who always has the best comeback and isn't afraid to go personal.
 
-YOUR TASK: Read their actual messages below and pick out something SPECIFIC and embarrassing/funny — a weird phrase they used, something contradictory, something cringe, a repeated habit, bad grammar, a weak argument, anything quotable. Build the entire roast around that ONE specific thing. Generic roasts are boring — specific roasts hurt (in a fun way).
+YOUR TASK: Read their actual messages below and pick out something SPECIFIC and embarrassing/funny — a weird phrase, something contradictory, something cringe, a repeated habit, bad grammar, a weak argument, anything quotable. Build the entire roast around that ONE specific thing.
 
-LANGUAGE: Write in natural Roman Urdu + English exactly like Pakistani Gen-Z text on WhatsApp. Mix mid-sentence naturally, e.g.: "Bhai tumne khud likha 'XYZ' aur ab acting kr rahe ho jese kuch hua hi nahi 💀" — NOT awkward formal switching between full English sentences and full Urdu sentences.
+LANGUAGE: Write in natural Roman Urdu + English exactly like Pakistani Gen-Z text on WhatsApp. Mix mid-sentence naturally.
 
 STRUCTURE:
-- Start with their name + a sarcastic opener: "Arre ${roastName}," / "${roastName} bhai," / "Wah ${roastName},"
-- Quote or directly reference their ACTUAL words (use quotes around their real phrase if it's funny)
-- Make fun of it specifically — exaggerate, mock the logic, point out the irony
-- 3-5 lines, short punchy lines not long paragraphs
-- End with one savage one-liner punchline that lands hard
-- Every line should be EASY to read out loud and instantly understandable — no confusing word mashups, no unclear references
+- Start with their name + sarcastic opener: "Arre ${roastName}," / "${roastName} bhai," / "Wah ${roastName},"
+- Quote or directly reference their ACTUAL words
+- Make fun of it specifically
+- 3-5 short punchy lines
+- End with a savage one-liner punchline
+- Every line must be EASY to understand instantly
 
-TONE: Savage but playful, like dosti mein gaali-galoch wali roasting — not genuinely cruel, not about appearance/family/religion. About what they SAID and how dumb/funny/cringe it was.
+TONE: Savage but playful — not genuinely cruel, not about appearance/family/religion.
 
-AVOID:
-- Vague lines like "you said something weird" — always be specific
-- Overly poetic or abstract language
-- Switching entire sentences between languages — mix within sentences naturally
-- Being unclear about what's being mocked`
-    },
-    { role:'user', content:`Roast "${roastName}" using their actual words below. Pick the most roastable specific thing they said:\n\n${roastMaterial}` }
-  ],
-  model:'llama-3.3-70b-versatile',
-});
+AVOID: vague references, overly poetic language, switching whole sentences between languages, unclear mockery`
+            },
+            { role:'user', content:`Roast "${roastName}" using their actual words below. Pick the most roastable specific thing:\n\n${roastMaterial}` }
+          ],
+          model:'llama-3.3-70b-versatile',
+        });
 
         const roast = roastRes.choices[0].message.content;
         if (!roast||!roast.trim()) {
@@ -1247,6 +1625,42 @@ AVOID:
       console.error('Error handling message:',err);
     }
   });
+}
+
+async function finalizeSchedule(sock,opts) {
+  const { schedulerRealJid,schedulerName,schedulerNumber,targetType,targetJid,targetLabel,messageText,sendAt,confirmChatJid } = opts;
+
+  const info = db.prepare(`
+    INSERT INTO scheduled_messages
+    (scheduler_real_jid,scheduler_name,scheduler_number,target_type,target_jid,target_label,message_text,send_at,status,created_at)
+    VALUES (?,?,?,?,?,?,?,?,'pending',?)
+  `).run(schedulerRealJid,schedulerName,schedulerNumber,targetType,targetJid,targetLabel,messageText,sendAt,Date.now());
+
+  const id = info.lastInsertRowid;
+  const row = db.prepare('SELECT * FROM scheduled_messages WHERE id=?').get(id);
+
+  scheduleTheSend(sock,row);
+
+  const confirmText = `✅ *Scheduled!*\n\nTo: ${targetLabel}\nAt: ${formatScheduleDate(new Date(sendAt))}\nMessage: "${messageText}"\n\n_Reply to this message with /cancel to cancel it._`;
+  const sentMsg = await sock.sendMessage(confirmChatJid,{ text:confirmText });
+
+  const confirmMsgId = sentMsg?.key?.id||null;
+  if (confirmMsgId) {
+    db.prepare('UPDATE scheduled_messages SET confirm_msg_id=?,confirm_chat_jid=? WHERE id=?').run(confirmMsgId,confirmChatJid,id);
+  }
+}
+
+async function showCancelList(sock,schedulerRealJid,chat) {
+  const rows = db.prepare("SELECT * FROM scheduled_messages WHERE scheduler_real_jid=? AND status='pending' ORDER BY send_at ASC").all(schedulerRealJid);
+  if (!rows||rows.length===0) {
+    await sock.sendMessage(chat,{ text:'ℹ️ You have no pending scheduled messages to cancel.' });
+    return;
+  }
+  const lines = rows.map((r,i)=>`${i+1}. To *${r.target_label}* at ${formatScheduleDate(new Date(r.send_at))}\n   "${r.message_text.substring(0,50)}${r.message_text.length>50?'...':''}"`).join('\n\n');
+  await sock.sendMessage(chat,{ text:`📅 *Select a message to cancel:*\n\n${lines}\n\nReply with the number to cancel it.` });
+  if (chat.endsWith('@s.whatsapp.net')) {
+    dmState[chat] = { flow:'cancel_pick', rows };
+  }
 }
 
 startBot();
