@@ -732,7 +732,7 @@ async function startBot() {
           try {
             const romanRes = await groq.chat.completions.create({
               messages: [
-                { role: 'system', content: 'You are a transliterator for a Pakistani WhatsApp group. Convert any non-English script (Urdu, Hindi, Arabic, etc.) to Roman Urdu — the casual way Pakistanis type on WhatsApp.\nRULES:\n- Do NOT translate to English, only convert the script to Roman letters\n- Keep English words exactly as they are\n- Write naturally like a Pakistani WhatsApp user e.g. "kitab pr likha hua tha mera naam", "kal market gaya tha yaar"\n- Output only the romanized text, nothing else, no explanation' },
+                { role: 'system', content: 'You are a transliterator for a Pakistani WhatsApp group. Convert any non-English script (Urdu, Hindi, Arabic, Pashto, etc.) to Roman letters — the casual way Pakistanis type on WhatsApp.\nSTRICT RULES:\n- Do NOT translate anything to English\n- ENGLISH WORDS MUST REMAIN EXACTLY AS THEY ARE — do not touch, transliterate, or change any word that is already in English\n- Only convert words that are in non-Latin script (Urdu, Hindi, Arabic script etc.) to Roman letters\n- Write the non-English words naturally like a Pakistani WhatsApp user e.g. "kitab pr likha hua tha", "kal market gaya tha yaar"\n- Output only the result, no explanation' },
                 { role: 'user', content: transcript.trim() }
               ],
               model: 'llama-3.3-70b-versatile',
