@@ -778,7 +778,12 @@ async function startBot() {
           return;
         }
 
-        return;
+        // let admin slash-commands (e.g. /groqstatus, /help) fall through to command handling below
+        if (trimmed.startsWith('/')) {
+          // fall through — do not return
+        } else {
+          return;
+        }
       }
 
       // ─── DM FLOWS ─────────────────────────────────────────────────────────────
@@ -1343,8 +1348,8 @@ async function startBot() {
             return;
           }
           const prefix = result.isMumbled
-            ? `🏙️ *Transcript* _(audio was unclear in parts)_:\n\n`
-            : `🏙️ *Transcript:*\n\n`;
+            ? `📃 *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `📃 *Transcript:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
           console.error('Transcribe error:', e);
@@ -1393,7 +1398,7 @@ RULES:
           }
           const prefix = result.isMumbled
             ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
-            : `🎤 *Voice note summary:*\n\n`;
+            :  `🎤*Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
