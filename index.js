@@ -311,7 +311,30 @@ async function backfillAllGroupNames(sock) {
     console.error('[GroupBackfill] Failed:',e.message);
   }
 }
+// returns array of {chat_id, group_name} for groups where both bot AND the given real number are members
+async function getSharedGroups(sock, personRealJid) {
+  const personNumber = personRealJid.split('@')[0];
+  await backfillAllGroupNames(sock);
+  const allGroups = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
+  const shared = [];
 
+  for (const g of allGroups) {
+    try {
+      const meta = await sock.groupMetadata(g.chat_id);
+      const participants = meta?.participants||[];
+      const isMember = participants.some(p => {
+        const pid = p.id||'';
+        // match by number regardless of @s.whatsapp.net or @lid suffix
+        return pid.split('@')[0]===personNumber || pid.startsWith(personNumber);
+      });
+      if (isMember) shared.push(g);
+    } catch(e) {
+      // if metadata fetch fails for a group (bot removed etc), skip it
+      continue;
+    }
+  }
+  return shared;
+}
 // parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
 function parseDateToken(token) {
   if (!token) return null;
@@ -954,16 +977,21 @@ async function startBot() {
               messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
             });
             return;
-          } else {
-            await backfillAllGroupNames(sock);
-            const groups = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
+      } else {
+            const personRealJid = senderRealJid;
+            if (!personRealJid) {
+              await sock.sendMessage(chat,{ text:'⚠️ You need to activate first to use @group from DM.\n\n*How to activate:*\n1. This is already my DM, so you\'re in the right place\n2. Just send: *Activate*\n3. Then try your /schedule command again' });
+              return;
+            }
+            await sock.sendMessage(chat,{ text:'⏳ Checking your groups, please wait a few seconds...' });
+            const groups = await getSharedGroups(sock,personRealJid);
             if (groups.length===0) {
-              await sock.sendMessage(chat,{ text:'⚠️ The bot is not currently in any groups.' });
+              await sock.sendMessage(chat,{ text:'⚠️ No shared groups found. You need to be a member of a group together with the bot to schedule a message there.' });
               return;
             }
             dmState[dmKeyForState] = { flow:'schedule_pick_group', matches:groups, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
             const listText = groups.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
-            await sock.sendMessage(chat,{ text:`📋 *Groups I'm in:*\n\n${listText}\n\nReply with the number of the group to schedule for it, or /cancel to abort.` });
+            await sock.sendMessage(chat,{ text:`📋 *Your shared groups with this bot:*\n\n${listText}\n\nReply with the number of the group to schedule for it, or /cancel to abort.` });
             return;
           }
         }
@@ -977,19 +1005,26 @@ async function startBot() {
           });
           return;
         }
-
-        await backfillAllGroupNames(sock);
-        const matches = await findGroupMatches(targetRaw);
+// targetIsGroupName — only match against groups this person shares with the bot
+        const personRealJidForMatch = senderRealJid;
+        if (!personRealJidForMatch) {
+          await sock.sendMessage(chat,{ text:'⚠️ You need to activate first to schedule to a group by name.\n\n*How to activate:*\n1. Send: *Activate* to this same DM\n2. Then try your /schedule command again' });
+          return;
+        }
+        await sock.sendMessage(chat,{ text:'⏳ Checking your groups, please wait a few seconds...' });
+        const sharedGroups = await getSharedGroups(sock,personRealJidForMatch);
+        const qLower = targetRaw.toLowerCase();
+        const exactMatches = sharedGroups.filter(g=>g.group_name.toLowerCase()===qLower);
+        const matches = exactMatches.length>0 ? exactMatches : sharedGroups.filter(g=>g.group_name.toLowerCase().includes(qLower));
 
         if (matches.length===0) {
-          const allKnown = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
-          if (allKnown.length===0) {
-            await sock.sendMessage(chat,{ text:`⚠️ No group found matching "${targetRaw}", and the bot isn't in any groups yet.` });
+          if (sharedGroups.length===0) {
+            await sock.sendMessage(chat,{ text:`⚠️ No shared groups found. You need to be a member of a group together with the bot to schedule a message there.` });
             return;
           }
-          dmState[dmKeyForState] = { flow:'schedule_pick_group', matches:allKnown, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
-          const listText = allKnown.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
-          await sock.sendMessage(chat,{ text:`⚠️ No exact match for "${targetRaw}". Here are all groups I'm in:\n\n${listText}\n\nReply with the number to pick one, or /cancel to abort.` });
+          dmState[dmKeyForState] = { flow:'schedule_pick_group', matches:sharedGroups, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
+          const listText = sharedGroups.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
+          await sock.sendMessage(chat,{ text:`⚠️ No match for "${targetRaw}" among your shared groups. Here are your shared groups:\n\n${listText}\n\nReply with the number to pick one, or /cancel to abort.` });
           return;
         }
         if (matches.length===1) {
@@ -1002,7 +1037,7 @@ async function startBot() {
         }
         dmState[dmKeyForState] = { flow:'schedule_pick_group', matches, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
         const listText = matches.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
-        await sock.sendMessage(chat,{ text:`Found multiple groups matching "${targetRaw}":\n\n${listText}\n\nReply with the number of the group, or /cancel to abort.` });
+        await sock.sendMessage(chat,{ text:`Found multiple shared groups matching "${targetRaw}":\n\n${listText}\n\nReply with the number of the group, or /cancel to abort.` });
         return;
       }
 
