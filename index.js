@@ -94,6 +94,15 @@ const groqRawClients = groqKeys.map(key => new Groq({ apiKey: key }));
 let currentGroqIndex = 0;
 console.log(`✅ Loaded ${groqRawClients.length} Groq API key(s)`);
 
+// ─── ROTATION TRACKING (for /groqstatus) ──────────────────────────────────────
+const groqStats = {
+  totalRequests: 0,
+  switchCount: 0,
+  lastSwitchAt: null,
+  keyUsageCount: new Array(groqRawClients.length).fill(0), // successful requests per key index
+  botStartedAt: Date.now(),
+};
+
 function isRateLimitError(err) {
   // Primary checks against known Groq/OpenAI-style error shapes
   if (err?.status === 429) return true;
@@ -120,14 +129,19 @@ function isRateLimitError(err) {
 async function groqRequestWithRetry(callFn) {
   const totalKeys = groqRawClients.length;
   let lastErr = null;
+  groqStats.totalRequests++;
   for (let attempt = 0; attempt < totalKeys; attempt++) {
     const client = groqRawClients[currentGroqIndex];
     try {
-      return await callFn(client);
+      const result = await callFn(client);
+      groqStats.keyUsageCount[currentGroqIndex]++;
+      return result;
     } catch (err) {
       lastErr = err;
       if (isRateLimitError(err)) {
         console.warn(`⚠️ Groq key #${currentGroqIndex+1} rate-limited, switching to next key...`);
+        groqStats.switchCount++;
+        groqStats.lastSwitchAt = Date.now();
         currentGroqIndex = (currentGroqIndex + 1) % totalKeys;
         continue;
       }
@@ -1217,6 +1231,37 @@ async function startBot() {
 
       // ─── ALL OTHER COMMANDS ───────────────────────────────────────────────────
 
+      // /groqstatus — admin-only, shows Groq key rotation health
+      if (cmd==='/groqstatus') {
+        const isAdminDM = isDM && msg.key.fromMe;
+        if (!isAdminDM) {
+          await sock.sendMessage(chat,{ text:'⚠️ This command is admin-only. Use it from the bot owner\'s DM.' });
+          return;
+        }
+        const uptimeMs = Date.now()-groqStats.botStartedAt;
+        const uptimeMin = Math.floor(uptimeMs/60000);
+        const uptimeStr = uptimeMin<60 ? `${uptimeMin}m` : `${Math.floor(uptimeMin/60)}h ${uptimeMin%60}m`;
+        const usageLines = groqStats.keyUsageCount.map((cnt,i)=>{
+          const marker = i===currentGroqIndex ? ' ⬅️ current' : '';
+          return `Key #${i+1}: ${cnt} successful requests${marker}`;
+        }).join('\n');
+        const lastSwitchStr = groqStats.lastSwitchAt
+          ? `${Math.floor((Date.now()-groqStats.lastSwitchAt)/60000)}m ago`
+          : 'never';
+        await sock.sendMessage(chat,{
+          text:`🔑 *Groq Rotation Status*\n\n`+
+            `Total keys loaded: ${groqRawClients.length}\n`+
+            `Currently active: Key #${currentGroqIndex+1}\n`+
+            `Total requests made: ${groqStats.totalRequests}\n`+
+            `Total rotations (rate-limit switches): ${groqStats.switchCount}\n`+
+            `Last switch: ${lastSwitchStr}\n`+
+            `Bot uptime: ${uptimeStr}\n\n`+
+            `*Per-key usage:*\n${usageLines}\n\n`+
+            `${groqStats.switchCount>0 ? '✅ Rotation has triggered at least once — it works!' : 'ℹ️ No rotation yet — still running on the first key.'}`
+        });
+        return;
+      }
+
       // /help
       if (cmd==='/help') {
         await sock.sendMessage(chat,{
@@ -1347,8 +1392,8 @@ RULES:
             return;
           }
           const prefix = result.isMumbled
-            ? `🏙️ *Voice note summary* _(audio unclear in parts)_:\n\n`
-            : `🏙️ *Voice note summary:*\n\n`;
+            ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
+            : `🎤 *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
