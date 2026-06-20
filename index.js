@@ -69,6 +69,22 @@ db.exec(`
     confirm_msg_id TEXT,
     confirm_chat_jid TEXT
   );
+  CREATE TABLE IF NOT EXISTS ask_chains (
+    real_jid TEXT PRIMARY KEY,
+    chat_id TEXT,
+    chain_step INTEGER,
+    history TEXT,
+    last_bot_msg_id TEXT,
+    updated_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS ask_threads (
+    chat_id TEXT,
+    participant_id TEXT,
+    last_bot_msg_id TEXT,
+    history TEXT,
+    updated_at INTEGER,
+    PRIMARY KEY (chat_id, participant_id)
+  );
 `);
 
 const insertMsg = db.prepare(`
@@ -319,6 +335,70 @@ function getActivatedJid(lid) {
   return row?.real_jid||null;
 }
 
+// ─── /ASK CHAIN SYSTEM (DM start, continue via DM-reply or /ask1 /ask2... in same group) ──
+
+function startAskChain(realJid, chatId, question, answer, botMsgId) {
+  const history = [{ q: question, a: answer }];
+  db.prepare(`
+    INSERT OR REPLACE INTO ask_chains (real_jid,chat_id,chain_step,history,last_bot_msg_id,updated_at)
+    VALUES (?,?,?,?,?,?)
+  `).run(realJid, chatId, 0, JSON.stringify(history), botMsgId||null, Date.now());
+}
+
+function getAskChain(realJid) {
+  const row = db.prepare('SELECT * FROM ask_chains WHERE real_jid=?').get(realJid);
+  if (!row) return null;
+  return { ...row, history: JSON.parse(row.history) };
+}
+
+function appendAskChain(realJid, step, question, answer, botMsgId) {
+  const chain = getAskChain(realJid);
+  if (!chain) return null;
+  chain.history.push({ q: question, a: answer });
+  db.prepare(`
+    UPDATE ask_chains SET chain_step=?,history=?,last_bot_msg_id=?,updated_at=? WHERE real_jid=?
+  `).run(step, JSON.stringify(chain.history), botMsgId||chain.last_bot_msg_id, Date.now(), realJid);
+  return chain;
+}
+
+function buildAskMessages(history, newQuestion) {
+  const messages = [
+    { role:'system', content:'You are a helpful assistant in a WhatsApp chat. Answer clearly and concisely in plain text. No markdown formatting. Use the prior conversation for context.' }
+  ];
+  for (const turn of history) {
+    messages.push({ role:'user', content: turn.q });
+    messages.push({ role:'assistant', content: turn.a });
+  }
+  messages.push({ role:'user', content: newQuestion });
+  return messages;
+}
+
+// ─── /HERE ASK THREAD SYSTEM (group-only, continued via reply to bot's message) ──────────
+
+function startAskThread(chatId, participantId, question, answer, botMsgId) {
+  const history = [{ q: question, a: answer }];
+  db.prepare(`
+    INSERT OR REPLACE INTO ask_threads (chat_id,participant_id,last_bot_msg_id,history,updated_at)
+    VALUES (?,?,?,?,?)
+  `).run(chatId, participantId, botMsgId, JSON.stringify(history), Date.now());
+}
+
+function getAskThread(chatId, participantId) {
+  const row = db.prepare('SELECT * FROM ask_threads WHERE chat_id=? AND participant_id=?').get(chatId, participantId);
+  if (!row) return null;
+  return { ...row, history: JSON.parse(row.history) };
+}
+
+function appendAskThread(chatId, participantId, question, answer, botMsgId) {
+  const thread = getAskThread(chatId, participantId);
+  if (!thread) return null;
+  thread.history.push({ q: question, a: answer });
+  db.prepare(`
+    UPDATE ask_threads SET last_bot_msg_id=?,history=?,updated_at=? WHERE chat_id=? AND participant_id=?
+  `).run(botMsgId, JSON.stringify(thread.history), Date.now(), chatId, participantId);
+  return thread;
+}
+
 function hasMuteAccess(realJid) {
   if (!realJid) return false;
   return !!db.prepare('SELECT real_jid FROM mute_access WHERE real_jid=?').get(realJid);
@@ -369,6 +449,30 @@ async function sendDM(sock,lid,senderName,chat,text) {
       mentions:[lid]
     });
     return false;
+  }
+}
+
+// Like sendDM, but returns the sent message object (or null on failure) so callers
+// can capture the WhatsApp message id for later reply-tracking (e.g. /ask chains).
+async function sendDMWithId(sock,lid,senderName,chat,text) {
+  try {
+    const realJid = getActivatedJid(lid);
+    if (!realJid) {
+      await sock.sendMessage(chat,{
+        text:`@${senderName} To receive results privately, please activate first.\n\n*How to activate:*\n1. Open this bot's contact\n2. Send: *Activate*\n\nThen try the command again here. Or use */here [command]* to get results in this group.`,
+        mentions:[lid]
+      });
+      return null;
+    }
+    const sentMsg = await sock.sendMessage(realJid,{ text });
+    return sentMsg||null;
+  } catch(err) {
+    console.error('❌ sendDMWithId failed:',err?.message||err);
+    await sock.sendMessage(chat,{
+      text:`📦 *[Private Delivery Failed]* Couldn't send DM to @${senderName}. Here is your result:\n\n${text}`,
+      mentions:[lid]
+    });
+    return null;
   }
 }
 
@@ -792,6 +896,29 @@ async function startBot() {
         const realJid = msg.key.remoteJidAlt||chat;
         const state = dmState[realJid];
 
+        // ─── /ASK CHAIN CONTINUATION via DM reply (must quote bot's last message) ──
+        if (!trimmed.startsWith('/') && quotedStanzaId) {
+          const chain = getAskChain(realJid);
+          if (chain && chain.chat_id===chat && chain.last_bot_msg_id===quotedStanzaId) {
+            const followUpQuestion = trimmed;
+            if (followUpQuestion.length>=2) {
+              const askMessages = buildAskMessages(chain.history, followUpQuestion);
+              try {
+                const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
+                const answer = res.choices[0].message.content;
+                if (answer && answer.trim()) {
+                  const sentMsg = await sock.sendMessage(realJid,{ text:`🤖 ${answer}` });
+                  const newBotMsgId = sentMsg?.key?.id||null;
+                  appendAskChain(realJid, chain.chain_step, followUpQuestion, answer, newBotMsgId);
+                }
+              } catch(e) {
+                console.error('Ask-chain DM continuation error:',e);
+              }
+              return;
+            }
+          }
+        }
+
         if (trimmed.toLowerCase()==='activate') {
           const botJid = sock.user?.id ? sock.user.id.split(':')[0]+'@s.whatsapp.net' : null;
           if (botJid&&realJid.split('@')[0]===botJid.split('@')[0]) return;
@@ -899,6 +1026,20 @@ async function startBot() {
           insertMsg.run(chat,senderId,senderName,text,timestamp);
         }
 
+        // ─── ACTIVATION CHECK for DM commands ─────────────────────────────────────
+        // If this is a slash-command in DM, from a real person (not bot owner),
+        // and they aren't activated, block here with a clear message.
+        if (trimmed.startsWith('/')) {
+          const dmCmdLower = trimmed.split(/\s+/)[0].toLowerCase();
+          const isActivated = !!getActivatedJid(chat);
+          if (!isActivated) {
+            await sock.sendMessage(chat,{
+              text:`⚠️ You need to activate first to use commands in DM.\n\n*How to activate:*\n1. Send: *Activate*\n2. Then try *${dmCmdLower}* again`
+            });
+            return;
+          }
+        }
+
         // fall through to command handling below (DM commands like /schedule work too)
       }
 
@@ -910,6 +1051,51 @@ async function startBot() {
       }
 
       const trimmedText = text.trim();
+
+      // ─── /HERE ASK THREAD CONTINUATION (reply to bot's previous group answer) ────
+      // This must run BEFORE the slash-command gate since a continuation reply has no leading "/".
+      if (isGroup && !msg.key.fromMe && quotedStanzaId) {
+        // reliable check: was the quoted message's stanzaId the one we stored as last_bot_msg_id for this exact person?
+        const existingThread = getAskThread(chat, lid);
+        if (existingThread) {
+          const senderRealJidForMute = getActivatedJid(lid);
+          const isMutedForThread = !hasMuteAccess(senderRealJidForMute) && isMutedCheck(chat,lid);
+          if (isMutedForThread) {
+            await sock.sendMessage(chat,{
+              text:`@${senderName} 🔇 Your bot access in this group has been restricted by the Mute Access holder. If you have any complaints, write *Complain* in the DM of this bot number.`,
+              mentions:[lid]
+            });
+            return;
+          }
+          if (existingThread.last_bot_msg_id === quotedStanzaId) {
+            // valid continuation
+            const followUpQuestion = trimmedText;
+            if (followUpQuestion && followUpQuestion.length>=2) {
+              const askMessages = buildAskMessages(existingThread.history, followUpQuestion);
+              try {
+                const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
+                const answer = res.choices[0].message.content;
+                if (answer && answer.trim()) {
+                  const sentMsg = await sock.sendMessage(chat,{ text:`🤖 ${answer}`, mentions:[lid] });
+                  const newBotMsgId = sentMsg?.key?.id||null;
+                  if (newBotMsgId) appendAskThread(chat, lid, followUpQuestion, answer, newBotMsgId);
+                }
+              } catch(e) {
+                console.error('Ask-thread continuation error:',e);
+              }
+              return;
+            }
+          } else {
+            // they replied to an OLD bot message from a thread that's since been reset
+            await sock.sendMessage(chat,{
+              text:`@${senderName} ⚠️ You started a new chat with */here ask*. You can't access the previous one now.`,
+              mentions:[lid]
+            });
+            return;
+          }
+        }
+      }
+
       if (!trimmedText.startsWith('/')) return;
 
       const parts = trimmedText.split(/\s+/);
@@ -1285,7 +1471,8 @@ async function startBot() {
             `*/english* — reply to a message to translate it\n\n`+
             `*/roast @person* — roast someone based on their messages\n`+
             `*/roast* — reply to a message to roast based on it\n\n`+
-            `*/ask question* — ask AI anything\n\n`+
+            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group)\n`+
+            `*/here ask question* — ask AI in this group (reply to bot's answer to continue the chat)\n\n`+
             `*/remind 10min do homework* — get a reminder\n\n`+
             `*/schedule 9:30am message @923001234567* — schedule a message\n`+
             `*/schedule 25-05-2026 9:30am message @923001234567* — schedule for a date\n`+
@@ -1348,8 +1535,8 @@ async function startBot() {
             return;
           }
           const prefix = result.isMumbled
-            ? `📃 *Transcript* _(audio was unclear in parts)_:\n\n`
-            : `📃 *Transcript:*\n\n`;
+            ? `📝 *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `📝 *Transcript:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
           console.error('Transcribe error:', e);
@@ -1398,7 +1585,7 @@ RULES:
           }
           const prefix = result.isMumbled
             ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
-            :  `🎤*Voice note summary:*\n\n`;
+            : `🎤 *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
@@ -1748,9 +1935,10 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           await deliver(sock,lid,senderName,chat,`🤖 I am created by Irtaza Ahmad. For contacting him, email him at irtazaad@gmail.com.`,replyInGroup);
           return;
         }
+
         const res = await groq.chat.completions.create({
           messages:[
-            { role:'system', content:'You are a helpful assistant in a WhatsApp group. Answer clearly and concisely in plain text. No markdown formatting.' },
+            { role:'system', content:'You are a helpful assistant in a WhatsApp chat. Answer clearly and concisely in plain text. No markdown formatting.' },
             { role:'user', content:question }
           ],
           model:'llama-3.3-70b-versatile',
@@ -1760,7 +1948,72 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           await sock.sendMessage(chat,{ text:'⚠️ Could not get an answer. Please try again.' });
           return;
         }
-        await deliver(sock,lid,senderName,chat,`🤖 ${answer}`,replyInGroup);
+
+        if (replyInGroup) {
+          // ─── /here ask: starts a fresh THREAD for this person in this group ──────
+          const sentMsg = await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
+          const botMsgId = sentMsg?.key?.id||null;
+          if (botMsgId) startAskThread(chat, lid, question, answer, botMsgId);
+        } else {
+          // ─── plain /ask: starts/resets a CHAIN for this person (DM delivery) ─────
+          const sentMsg = await sendDMWithId(sock,lid,senderName,chat,`🤖 ${answer}`);
+          if (sentMsg) {
+            const botMsgId = sentMsg?.key?.id||null;
+            startAskChain(senderRealJid||lid, chat, question, answer, botMsgId);
+          }
+        }
+        return;
+      }
+
+      // ─── /ask1, /ask2, /ask3... — sequential continuation of the /ask chain ──────
+      if (/^\/ask\d+$/.test(cmd)) {
+        if (!isGroup) {
+          await sock.sendMessage(chat,{ text:`⚠️ ${cmd} only works inside a group. In DM, just reply to the bot's previous answer to continue.` });
+          return;
+        }
+        const requestedStep = parseInt(cmd.replace('/ask',''));
+        const question = effectiveParts.slice(1).join(' ').trim();
+
+        if (!question) {
+          await sock.sendMessage(chat,{ text:`⚠️ Please provide a question.\nExample: ${cmd} continuing question` });
+          return;
+        }
+        if (question.length<3) {
+          await sock.sendMessage(chat,{ text:'⚠️ Question is too short. Please be more specific.' });
+          return;
+        }
+        if (question.length>1000) {
+          await sock.sendMessage(chat,{ text:'⚠️ Question is too long. Keep it under 1000 characters.' });
+          return;
+        }
+
+        const chainOwnerJid = senderRealJid||lid;
+        const chain = getAskChain(chainOwnerJid);
+
+        if (!chain) {
+          await sock.sendMessage(chat,{ text:`⚠️ No active /ask conversation found. Start one first with */ask your question*.` });
+          return;
+        }
+        if (chain.chat_id !== chat) {
+          await sock.sendMessage(chat,{ text:`⚠️ Your /ask conversation isn't active in this group. Continue it from where it was started.` });
+          return;
+        }
+        const expectedStep = chain.chain_step + 1;
+        if (requestedStep !== expectedStep) {
+          await sock.sendMessage(chat,{ text:`⚠️ Wrong sequence. Your next continuation should be */ask${expectedStep}*, not ${cmd}.` });
+          return;
+        }
+
+        const askMessages = buildAskMessages(chain.history, question);
+        const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
+        const answer = res.choices[0].message.content;
+        if (!answer||!answer.trim()) {
+          await sock.sendMessage(chat,{ text:'⚠️ Could not get an answer. Please try again.' });
+          return;
+        }
+
+        appendAskChain(chainOwnerJid, requestedStep, question, answer);
+        await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
         return;
       }
 
