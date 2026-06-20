@@ -82,6 +82,7 @@ db.exec(`
     participant_id TEXT,
     last_bot_msg_id TEXT,
     history TEXT,
+    all_bot_msg_ids TEXT,
     updated_at INTEGER,
     PRIMARY KEY (chat_id, participant_id)
   );
@@ -377,25 +378,27 @@ function buildAskMessages(history, newQuestion) {
 
 function startAskThread(chatId, participantId, question, answer, botMsgId) {
   const history = [{ q: question, a: answer }];
+  const allBotMsgIds = botMsgId ? [botMsgId] : [];
   db.prepare(`
-    INSERT OR REPLACE INTO ask_threads (chat_id,participant_id,last_bot_msg_id,history,updated_at)
-    VALUES (?,?,?,?,?)
-  `).run(chatId, participantId, botMsgId, JSON.stringify(history), Date.now());
+    INSERT OR REPLACE INTO ask_threads (chat_id,participant_id,last_bot_msg_id,history,all_bot_msg_ids,updated_at)
+    VALUES (?,?,?,?,?,?)
+  `).run(chatId, participantId, botMsgId, JSON.stringify(history), JSON.stringify(allBotMsgIds), Date.now());
 }
 
 function getAskThread(chatId, participantId) {
   const row = db.prepare('SELECT * FROM ask_threads WHERE chat_id=? AND participant_id=?').get(chatId, participantId);
   if (!row) return null;
-  return { ...row, history: JSON.parse(row.history) };
+  return { ...row, history: JSON.parse(row.history), all_bot_msg_ids: row.all_bot_msg_ids ? JSON.parse(row.all_bot_msg_ids) : [] };
 }
 
 function appendAskThread(chatId, participantId, question, answer, botMsgId) {
   const thread = getAskThread(chatId, participantId);
   if (!thread) return null;
   thread.history.push({ q: question, a: answer });
+  if (botMsgId) thread.all_bot_msg_ids.push(botMsgId);
   db.prepare(`
-    UPDATE ask_threads SET last_bot_msg_id=?,history=?,updated_at=? WHERE chat_id=? AND participant_id=?
-  `).run(botMsgId, JSON.stringify(thread.history), Date.now(), chatId, participantId);
+    UPDATE ask_threads SET last_bot_msg_id=?,history=?,all_bot_msg_ids=?,updated_at=? WHERE chat_id=? AND participant_id=?
+  `).run(botMsgId, JSON.stringify(thread.history), JSON.stringify(thread.all_bot_msg_ids), Date.now(), chatId, participantId);
   return thread;
 }
 
@@ -1068,7 +1071,7 @@ async function startBot() {
             return;
           }
           if (existingThread.last_bot_msg_id === quotedStanzaId) {
-            // valid continuation
+            // valid continuation — replying to the MOST RECENT bot answer in this thread
             const followUpQuestion = trimmedText;
             if (followUpQuestion && followUpQuestion.length>=2) {
               const askMessages = buildAskMessages(existingThread.history, followUpQuestion);
@@ -1085,14 +1088,16 @@ async function startBot() {
               }
               return;
             }
-          } else {
-            // they replied to an OLD bot message from a thread that's since been reset
+          } else if (existingThread.all_bot_msg_ids && existingThread.all_bot_msg_ids.includes(quotedStanzaId)) {
+            // they replied to an OLDER bot message from a thread that's since moved on / been reset
             await sock.sendMessage(chat,{
               text:`@${senderName} ⚠️ You started a new chat with */here ask*. You can't access the previous one now.`,
               mentions:[lid]
             });
             return;
           }
+          // else: they replied to something unrelated (their own message, someone else's, etc.)
+          // — fall through silently, this is not a thread-continuation attempt at all
         }
       }
 
@@ -1535,8 +1540,8 @@ async function startBot() {
             return;
           }
           const prefix = result.isMumbled
-            ? `📝 *Transcript* _(audio was unclear in parts)_:\n\n`
-            : `📝 *Transcript:*\n\n`;
+            ? `🏙️ *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `🏙️ *Transcript:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
           console.error('Transcribe error:', e);
@@ -1584,8 +1589,8 @@ RULES:
             return;
           }
           const prefix = result.isMumbled
-            ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
-            : `🎤 *Voice note summary:*\n\n`;
+            ? `🏙️ *Voice note summary* _(audio unclear in parts)_:\n\n`
+            : `🏙️ *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
