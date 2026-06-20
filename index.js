@@ -336,15 +336,6 @@ function getActivatedJid(lid) {
   return row?.real_jid||null;
 }
 
-// Returns a stable identity for a group participant: the resolved real JID if we
-// already have a lid<->real_jid mapping for them, otherwise falls back to the raw lid.
-// This matters because WhatsApp can send different @lid/@s.whatsapp.net representations
-// for the SAME person across different messages — using the raw lid alone for thread/chain
-// storage would silently break lookups when the representation changes between messages.
-function getStableParticipantKey(lid) {
-  return getActivatedJid(lid) || lid;
-}
-
 // ─── /ASK CHAIN SYSTEM (DM start, continue via DM-reply or /ask1 /ask2... in same group) ──
 
 function startAskChain(realJid, chatId, question, answer, botMsgId) {
@@ -1068,15 +1059,7 @@ async function startBot() {
       // This must run BEFORE the slash-command gate since a continuation reply has no leading "/".
       if (isGroup && !msg.key.fromMe && quotedStanzaId) {
         // reliable check: was the quoted message's stanzaId the one we stored as last_bot_msg_id for this exact person?
-        // Check both the stable (resolved) key and the raw lid, since the lid<->real_jid
-        // mapping may have been learned AFTER the thread was originally started.
-        const stableKey = getStableParticipantKey(lid);
-        let existingThread = getAskThread(chat, stableKey);
-        let threadKey = stableKey;
-        if (!existingThread && stableKey !== lid) {
-          existingThread = getAskThread(chat, lid);
-          threadKey = lid;
-        }
+        const existingThread = getAskThread(chat, lid);
         if (existingThread) {
           const senderRealJidForMute = getActivatedJid(lid);
           const isMutedForThread = !hasMuteAccess(senderRealJidForMute) && isMutedCheck(chat,lid);
@@ -1098,7 +1081,7 @@ async function startBot() {
                 if (answer && answer.trim()) {
                   const sentMsg = await sock.sendMessage(chat,{ text:`🤖 ${answer}`, mentions:[lid] });
                   const newBotMsgId = sentMsg?.key?.id||null;
-                  if (newBotMsgId) appendAskThread(chat, threadKey, followUpQuestion, answer, newBotMsgId);
+                  if (newBotMsgId) appendAskThread(chat, lid, followUpQuestion, answer, newBotMsgId);
                 }
               } catch(e) {
                 console.error('Ask-thread continuation error:',e);
@@ -1975,16 +1958,13 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           // ─── /here ask: starts a fresh THREAD for this person in this group ──────
           const sentMsg = await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
           const botMsgId = sentMsg?.key?.id||null;
-          if (botMsgId) startAskThread(chat, getStableParticipantKey(lid), question, answer, botMsgId);
+          if (botMsgId) startAskThread(chat, lid, question, answer, botMsgId);
         } else {
           // ─── plain /ask: starts/resets a CHAIN for this person (DM delivery) ─────
           const sentMsg = await sendDMWithId(sock,lid,senderName,chat,`🤖 ${answer}`);
           if (sentMsg) {
             const botMsgId = sentMsg?.key?.id||null;
-            // For DM-started chains, use the same identity resolution as the reply-side
-            // lookup (msg.key.remoteJidAlt||chat) so a later reply always finds this chain.
-            const chainKey = isDM ? (msg.key.remoteJidAlt||chat) : (senderRealJid||lid);
-            startAskChain(chainKey, chat, question, answer, botMsgId);
+            startAskChain(senderRealJid||lid, chat, question, answer, botMsgId);
           }
         }
         return;
