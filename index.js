@@ -297,6 +297,7 @@ async function refreshGroupName(sock,chatId) {
     return null;
   }
 }
+
 async function backfillAllGroupNames(sock) {
   try {
     const groups = await sock.groupFetchAllParticipating();
@@ -312,12 +313,10 @@ async function backfillAllGroupNames(sock) {
 }
 
 // parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
-// returns { day, month, year } where year may be null (means "figure out via rolling window")
 function parseDateToken(token) {
   if (!token) return null;
   let t = token.toLowerCase().replace(/(\d)(st|nd|rd|th)/,'$1');
 
-  // DD/MM/YY or DD-MM-YY or DD/MM/YYYY or DD-MM-YYYY
   let m = t.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/);
   if (m) {
     const day = parseInt(m[1]);
@@ -328,7 +327,6 @@ function parseDateToken(token) {
     return { day, month, year };
   }
 
-  // DDmonthYYYY or DDmonth (e.g. 25may2026, 25may)
   m = t.match(/^(\d{1,2})([a-z]+)(\d{2,4})?$/);
   if (m) {
     const day = parseInt(m[1]);
@@ -341,7 +339,6 @@ function parseDateToken(token) {
     return { day, month, year };
   }
 
-  // just a day number e.g. "25"
   m = t.match(/^(\d{1,2})$/);
   if (m) {
     const day = parseInt(m[1]);
@@ -352,12 +349,12 @@ function parseDateToken(token) {
   return null;
 }
 
-// parse time token like "9:30am", "9am", "09:30", "21:30", "9:30pm"
+// parse time token like "9:30am", "9am", "09:30", "21:30", "9:30pm", "a.m"/"p.m"
 function parseTimeToken(token) {
   if (!token) return null;
   let t = token.toLowerCase().trim();
+  t = t.replace(/\./g,''); // strip periods so "a.m" becomes "am", "p.m" becomes "pm"
 
-  // 12hr with am/pm: 9:30am, 9am, 9:30 pm
   let m = t.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/);
   if (m) {
     let hour = parseInt(m[1]);
@@ -369,19 +366,15 @@ function parseTimeToken(token) {
     return { hour, minute, hadAmPm:true };
   }
 
-  // 24hr: 09:30, 21:30, 9:30 (ambiguous - needs am/pm)
   m = t.match(/^(\d{1,2}):(\d{2})$/);
   if (m) {
     const hour = parseInt(m[1]);
     const minute = parseInt(m[2]);
     if (hour<0||hour>23||minute<0||minute>59) return null;
-    // if hour > 12, unambiguous 24hr format
     if (hour>12) return { hour, minute, hadAmPm:true };
-    // ambiguous, needs am/pm
     return { hour, minute, hadAmPm:false };
   }
 
-  // just hour, e.g. "9" or "21" - ambiguous if <=12
   m = t.match(/^(\d{1,2})$/);
   if (m) {
     const hour = parseInt(m[1]);
@@ -393,8 +386,6 @@ function parseTimeToken(token) {
   return null;
 }
 
-// builds final Date object given parsed date/time parts and "now"
-// returns { date: Date, error: string|null }
 function resolveScheduleDateTime(dateTok, timeTok, now) {
   const timeParsed = parseTimeToken(timeTok);
   if (!timeParsed) {
@@ -416,7 +407,6 @@ function resolveScheduleDateTime(dateTok, timeTok, now) {
   result.setSeconds(0,0);
 
   if (!dateParsed) {
-    // no date given — next upcoming occurrence of this time
     result.setHours(timeParsed.hour,timeParsed.minute,0,0);
     if (result.getTime()<=now.getTime()) {
       result.setDate(result.getDate()+1);
@@ -424,11 +414,9 @@ function resolveScheduleDateTime(dateTok, timeTok, now) {
     return { date: result };
   }
 
-  // date given
   const { day, month, year } = dateParsed;
 
   if (year!==null) {
-    // explicit year given
     const candidate = new Date(year, month-1, day, timeParsed.hour, timeParsed.minute, 0, 0);
     if (isNaN(candidate.getTime())||candidate.getDate()!==day) {
       return { error: `⚠️ "${dateTok}" is not a valid date.` };
@@ -439,7 +427,6 @@ function resolveScheduleDateTime(dateTok, timeTok, now) {
     return { date: candidate };
   }
 
-  // no year — rolling 12 month window from now
   const windowEnd = new Date(now);
   windowEnd.setFullYear(windowEnd.getFullYear()+1);
 
@@ -448,12 +435,9 @@ function resolveScheduleDateTime(dateTok, timeTok, now) {
 
   let candidate = new Date(targetYear, targetMonth-1, day, timeParsed.hour, timeParsed.minute, 0, 0);
 
-  // if month wasn't specified, just use day in current/next month logic
   if (month===null) {
-    // just a day number, no month — find next occurrence of that day-of-month
     candidate = new Date(now.getFullYear(), now.getMonth(), day, timeParsed.hour, timeParsed.minute, 0, 0);
     if (candidate.getDate()!==day) {
-      // invalid for this month (e.g. 31st in a 30-day month) — roll to next valid month
       candidate = new Date(now.getFullYear(), now.getMonth()+1, day, timeParsed.hour, timeParsed.minute, 0, 0);
     }
     while (candidate.getTime()<=now.getTime()||candidate.getDate()!==day) {
@@ -461,12 +445,10 @@ function resolveScheduleDateTime(dateTok, timeTok, now) {
       if (candidate>windowEnd) break;
     }
   } else {
-    // month + day given, no year
     if (candidate.getDate()!==day) {
       return { error: `⚠️ "${dateTok}" is not a valid date.` };
     }
     if (candidate.getTime()<=now.getTime()) {
-      // roll to next year
       candidate = new Date(targetYear+1, targetMonth-1, day, timeParsed.hour, timeParsed.minute, 0, 0);
     }
   }
@@ -495,10 +477,8 @@ function formatScheduleDate(date) {
 async function findGroupMatches(query) {
   const all = db.prepare('SELECT chat_id,group_name FROM known_groups').all();
   const qLower = query.toLowerCase();
-  // exact match first
   const exact = all.filter(g=>g.group_name.toLowerCase()===qLower);
   if (exact.length>0) return exact;
-  // partial match
   return all.filter(g=>g.group_name.toLowerCase().includes(qLower));
 }
 
@@ -523,7 +503,6 @@ async function executeScheduledSend(sock,row) {
     db.prepare('UPDATE scheduled_messages SET status=? WHERE id=?').run('sent',current.id);
     console.log(`[Schedule] Sent #${current.id} to ${current.target_jid}`);
 
-    // notify scheduler it was sent
     try {
       await sock.sendMessage(current.scheduler_real_jid,{ text:`✅ Your scheduled message to ${current.target_label} has been sent.` });
     } catch(e) {}
@@ -561,11 +540,11 @@ async function startBot() {
       const shouldReconnect = code!==DisconnectReason.loggedOut;
       console.log('Connection closed. Code:',code,'| Reconnecting:',shouldReconnect);
       if (shouldReconnect) startBot();
-  } else if (connection==='open') {
-  console.log('Connected to WhatsApp!');
-  loadPendingSchedules(sock);
-  backfillAllGroupNames(sock);
-}
+    } else if (connection==='open') {
+      console.log('Connected to WhatsApp!');
+      loadPendingSchedules(sock);
+      backfillAllGroupNames(sock);
+    }
   });
 
   sock.ev.on('creds.update',saveCreds);
@@ -713,6 +692,23 @@ async function startBot() {
           return;
         }
 
+        // ─── /cancel from DM: reply-to-confirmation takes priority over list ──────
+        if (trimmed.toLowerCase()==='/cancel') {
+          if (quotedStanzaId) {
+            const row = db.prepare("SELECT * FROM scheduled_messages WHERE confirm_msg_id=? AND status='pending'").get(quotedStanzaId);
+            if (!row) {
+              await sock.sendMessage(realJid,{ text:'⚠️ Could not find a matching scheduled message for that confirmation, or it was already sent/cancelled.' });
+              return;
+            }
+            db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
+            if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
+            await sock.sendMessage(realJid,{ text:`✅ Scheduled message to ${row.target_label} has been cancelled.` });
+            return;
+          }
+          await showCancelList(sock,realJid,realJid);
+          return;
+        }
+
         if (state) {
           if (state.flow==='mute_access'&&state.step==='awaiting_reason') {
             delete dmState[realJid];
@@ -728,15 +724,14 @@ async function startBot() {
             return;
           }
           if (state.flow==='schedule_pick_group') {
-            // user picked a number from group list
             const num = parseInt(trimmed);
-            if (isNaN(num)||num<1||num>state.matches.length) {
-              await sock.sendMessage(realJid,{ text:`⚠️ Please reply with a valid number between 1 and ${state.matches.length}, or type /cancel to abort.` });
-              return;
-            }
             if (trimmed.toLowerCase()==='/cancel') {
               delete dmState[realJid];
               await sock.sendMessage(realJid,{ text:'❌ Scheduling cancelled.' });
+              return;
+            }
+            if (isNaN(num)||num<1||num>state.matches.length) {
+              await sock.sendMessage(realJid,{ text:`⚠️ Please reply with a valid number between 1 and ${state.matches.length}, or type /cancel to abort.` });
               return;
             }
             const picked = state.matches[num-1];
@@ -754,16 +749,24 @@ async function startBot() {
             });
             return;
           }
-        }
-
-        if (trimmed.toLowerCase()==='/cancel') {
-          await showCancelList(sock,realJid,realJid);
-          return;
-        }
-
-        // cancel by replying to confirmation message
-        if (trimmed.toLowerCase()==='/cancel'&&quotedStanzaId) {
-          // handled above already, but keep specific stanza cancel logic below
+          if (state.flow==='cancel_pick') {
+            if (trimmed.toLowerCase()==='/cancel') {
+              delete dmState[realJid];
+              await sock.sendMessage(realJid,{ text:'❌ Cancellation aborted.' });
+              return;
+            }
+            const num = parseInt(trimmed);
+            if (isNaN(num)||num<1||num>state.rows.length) {
+              await sock.sendMessage(realJid,{ text:`⚠️ Please reply with a valid number between 1 and ${state.rows.length}, or type /cancel to abort.` });
+              return;
+            }
+            const row = state.rows[num-1];
+            db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
+            if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
+            delete dmState[realJid];
+            await sock.sendMessage(realJid,{ text:`✅ Scheduled message #${num} to ${row.target_label} has been cancelled.` });
+            return;
+          }
         }
 
         if (!trimmed.startsWith('/')) {
@@ -805,7 +808,7 @@ async function startBot() {
 
       const senderRealJid = getActivatedJid(lid);
 
-      // ─── CANCEL (reply to confirmation message) ────────────────────────────────
+      // ─── CANCEL (reply to confirmation message, works in group too) ─────────────
       if (cmd==='/cancel'&&quotedStanzaId) {
         const row = db.prepare("SELECT * FROM scheduled_messages WHERE confirm_msg_id=? AND status='pending'").get(quotedStanzaId);
         if (!row) {
@@ -818,24 +821,10 @@ async function startBot() {
         return;
       }
 
-      // ─── CANCEL (no reply — show list) ─────────────────────────────────────────
+      // ─── CANCEL (no reply — show list; DM case is handled earlier already) ──────
       if (cmd==='/cancel') {
         await showCancelList(sock,senderRealJid||lid,chat);
         return;
-      }
-
-      // ─── handle numeric reply for cancel list (DM only state already handled above) ──
-      if (isDM&&dmState[chat]?.flow==='cancel_pick') {
-        const cstate = dmState[chat];
-        const num = parseInt(trimmedText);
-        if (!isNaN(num)&&num>=1&&num<=cstate.rows.length) {
-          const row = cstate.rows[num-1];
-          db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
-          if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
-          delete dmState[chat];
-          await sock.sendMessage(chat,{ text:`✅ Scheduled message #${num} to ${row.target_label} has been cancelled.` });
-          return;
-        }
       }
 
       // ─── /allscheduled ──────────────────────────────────────────────────────────
@@ -851,7 +840,7 @@ async function startBot() {
         return;
       }
 
-// ─── /schedule ──────────────────────────────────────────────────────────────
+      // ─── /schedule ──────────────────────────────────────────────────────────────
       if (cmd==='/schedule') {
         const args = effectiveParts.slice(1);
         if (args.length<2) {
@@ -867,19 +856,16 @@ async function startBot() {
         let targetIsGroupName = false;
         let beforeTarget = fullText;
 
-        // check for @group keyword at the end
         const groupKeywordMatch = fullText.match(/@group\s*$/i);
         if (groupKeywordMatch) {
           targetRaw = 'group';
           beforeTarget = fullText.substring(0,groupKeywordMatch.index).trim();
         } else {
-          // check for @number at the end
           const numberMatch = fullText.match(/@(\d{7,15})\s*$/);
           if (numberMatch) {
             targetRaw = numberMatch[1];
             beforeTarget = fullText.substring(0,numberMatch.index).trim();
           } else {
-            // check for @<multi-word group name> at the end
             const atIdx = fullText.lastIndexOf('@');
             if (atIdx===-1) {
               await sock.sendMessage(chat,{ text:'⚠️ Please specify a target.\nUse @number for a person, @group for this group (inside group only), or @GroupName from bot DM.' });
@@ -898,7 +884,6 @@ async function startBot() {
 
         const beforeParts = beforeTarget.split(/\s+/);
 
-        // try relative time format first
         const relTimeTokens = [];
         let idx = 0;
         while (idx<beforeParts.length&&beforeParts[idx].match(/^\d+(sec|min|hr)$/)) {
@@ -958,7 +943,6 @@ async function startBot() {
         const schedulerRealJid = senderRealJid || msg.key.remoteJidAlt || (isDM?chat:lid);
         const schedulerNumber = (schedulerRealJid||'').split('@')[0];
 
-        // ─── target resolution ──────────────────────────────────────────────────
         if (targetRaw==='group'&&!targetIsGroupName) {
           if (isGroup) {
             await refreshGroupName(sock,chat);
@@ -994,7 +978,6 @@ async function startBot() {
           return;
         }
 
-        // targetIsGroupName — match against known groups
         await backfillAllGroupNames(sock);
         const matches = await findGroupMatches(targetRaw);
 
@@ -1022,6 +1005,7 @@ async function startBot() {
         await sock.sendMessage(chat,{ text:`Found multiple groups matching "${targetRaw}":\n\n${listText}\n\nReply with the number of the group, or /cancel to abort.` });
         return;
       }
+
       // ─── MUTE COMMANDS ────────────────────────────────────────────────────────
       if (cmd==='/mute') {
         if (!isGroup) {
