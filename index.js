@@ -1476,7 +1476,7 @@ async function startBot() {
             `*/english* — reply to a message to translate it\n\n`+
             `*/roast @person* — roast someone based on their messages\n`+
             `*/roast* — reply to a message to roast based on it\n\n`+
-            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group)\n`+
+            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group — answers always go to DM)\n`+
             `*/here ask question* — ask AI in this group (reply to bot's answer to continue the chat)\n\n`+
             `*/remind 10min do homework* — get a reminder\n\n`+
             `*/schedule 9:30am message @923001234567* — schedule a message\n`+
@@ -2017,8 +2017,11 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           return;
         }
 
-        appendAskChain(chainOwnerJid, requestedStep, question, answer);
-        await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
+        const sentMsg = await sendDMWithId(sock,lid,senderName,chat,`🤖 ${answer}`);
+        if (sentMsg) {
+          const botMsgId = sentMsg?.key?.id||null;
+          appendAskChain(chainOwnerJid, requestedStep, question, answer, botMsgId);
+        }
         return;
       }
 
