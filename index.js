@@ -76,7 +76,92 @@ const insertMsg = db.prepare(`
   VALUES (?,?,?,?,?)
 `);
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+// ─── GROQ MULTI-KEY ROTATION ──────────────────────────────────────────────────
+const groqKeys = [];
+for (let i = 1; i <= 20; i++) {
+  const key = process.env[`GROQ_API_KEY_${i}`];
+  if (key) groqKeys.push(key);
+}
+if (groqKeys.length === 0 && process.env.GROQ_API_KEY) {
+  groqKeys.push(process.env.GROQ_API_KEY);
+}
+if (groqKeys.length === 0) {
+  console.error('❌ No Groq API keys found in .env (use GROQ_API_KEY_1, GROQ_API_KEY_2, ... or GROQ_API_KEY)');
+  process.exit(1);
+}
+
+const groqRawClients = groqKeys.map(key => new Groq({ apiKey: key }));
+let currentGroqIndex = 0;
+console.log(`✅ Loaded ${groqRawClients.length} Groq API key(s)`);
+
+function isRateLimitError(err) {
+  // Primary checks against known Groq/OpenAI-style error shapes
+  if (err?.status === 429) return true;
+  if (err?.statusCode === 429) return true;
+  if (err?.response?.status === 429) return true;
+  if (err?.error?.code === 'rate_limit_exceeded') return true;
+  if (err?.code === 'rate_limit_exceeded') return true;
+  if (/rate.?limit/i.test(err?.message||'')) return true;
+
+  // Safety net: stringify the whole error and look for 429 / rate-limit signals anywhere.
+  // Catches cases where the SDK nests the status differently than expected.
+  try {
+    const blob = JSON.stringify(err, Object.getOwnPropertyNames(err||{})) + ' ' + String(err);
+    if (/\b429\b/.test(blob)) return true;
+    if (/rate.?limit/i.test(blob)) return true;
+    if (/too many requests/i.test(blob)) return true;
+  } catch(e) {
+    // err couldn't be stringified (e.g. circular refs) — fall through
+  }
+
+  return false;
+}
+
+async function groqRequestWithRetry(callFn) {
+  const totalKeys = groqRawClients.length;
+  let lastErr = null;
+  for (let attempt = 0; attempt < totalKeys; attempt++) {
+    const client = groqRawClients[currentGroqIndex];
+    try {
+      return await callFn(client);
+    } catch (err) {
+      lastErr = err;
+      if (isRateLimitError(err)) {
+        console.warn(`⚠️ Groq key #${currentGroqIndex+1} rate-limited, switching to next key...`);
+        currentGroqIndex = (currentGroqIndex + 1) % totalKeys;
+        continue;
+      }
+      throw err; // non-rate-limit error, fail immediately
+    }
+  }
+  throw lastErr; // all keys exhausted
+}
+
+// drop-in replacement object — mimics the real groq client interface
+const groq = {
+  chat: {
+    completions: {
+      create: (params) => groqRequestWithRetry((client) => client.chat.completions.create(params))
+    }
+  },
+  audio: {
+    transcriptions: {
+      create: (params) => {
+        // params.file is a ReadStream which can only be consumed once.
+        // If params.__filePath is provided, regenerate a fresh stream on every retry attempt.
+        if (params.__filePath) {
+          const { __filePath, ...rest } = params;
+          return groqRequestWithRetry((client) => client.audio.transcriptions.create({
+            ...rest,
+            file: fs.createReadStream(__filePath)
+          }));
+        }
+        // fallback: no filePath given, can't safely retry a stream — single attempt only
+        return groqRawClients[currentGroqIndex].audio.transcriptions.create(params);
+      }
+    }
+  }
+};
 
 const dmState = {};
 let sockRef = null;
@@ -189,7 +274,7 @@ async function transcribeAudio(buffer, filename) {
   fs.writeFileSync(tmpPath, buffer);
   try {
     const detectRes = await groq.audio.transcriptions.create({
-      file: fs.createReadStream(tmpPath),
+      __filePath: tmpPath,
       model: 'whisper-large-v3',
       response_format: 'verbose_json',
     });
@@ -198,9 +283,8 @@ async function transcribeAudio(buffer, filename) {
     let finalSegments = detectRes.segments || [];
     const isUrduLike = detectedLang && ['ur', 'hi', 'pa', 'arb', 'ar'].includes(detectedLang);
     if (isUrduLike) {
-      fs.writeFileSync(tmpPath, buffer);
       const urduRes = await groq.audio.transcriptions.create({
-        file: fs.createReadStream(tmpPath),
+        __filePath: tmpPath,
         model: 'whisper-large-v3',
         response_format: 'verbose_json',
         language: 'ur',
