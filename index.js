@@ -297,6 +297,19 @@ async function refreshGroupName(sock,chatId) {
     return null;
   }
 }
+async function backfillAllGroupNames(sock) {
+  try {
+    const groups = await sock.groupFetchAllParticipating();
+    const ids = Object.keys(groups);
+    for (const id of ids) {
+      const name = groups[id]?.subject;
+      if (name) updateKnownGroup(id,name);
+    }
+    console.log(`[GroupBackfill] Synced ${ids.length} group names`);
+  } catch(e) {
+    console.error('[GroupBackfill] Failed:',e.message);
+  }
+}
 
 // parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
 // returns { day, month, year } where year may be null (means "figure out via rolling window")
@@ -548,10 +561,11 @@ async function startBot() {
       const shouldReconnect = code!==DisconnectReason.loggedOut;
       console.log('Connection closed. Code:',code,'| Reconnecting:',shouldReconnect);
       if (shouldReconnect) startBot();
-    } else if (connection==='open') {
-      console.log('Connected to WhatsApp!');
-      loadPendingSchedules(sock);
-    }
+  } else if (connection==='open') {
+  console.log('Connected to WhatsApp!');
+  loadPendingSchedules(sock);
+  backfillAllGroupNames(sock);
+}
   });
 
   sock.ev.on('creds.update',saveCreds);
@@ -837,141 +851,184 @@ async function startBot() {
         return;
       }
 
-      // ─── /schedule ──────────────────────────────────────────────────────────────
-      if (cmd==='/schedule') {
-        const args = effectiveParts.slice(1);
-        if (args.length<2) {
-          await sock.sendMessage(chat,{ text:'⚠️ Usage:\n/schedule 9:30am message @923001234567\n/schedule 25-05-2026 9:30am message @923001234567\n/schedule 30min message @923001234567 (in DM)\n/schedule 9am message @group (inside a group)\n/schedule 9am message @GroupName (from bot DM)' });
-          return;
-        }
+// ─── /schedule ──────────────────────────────────────────────────────────────
+if (cmd==='/schedule') {
+  const args = effectiveParts.slice(1);
+  if (args.length<2) {
+    await sock.sendMessage(chat,{ text:'⚠️ Usage:\n/schedule 9:30am message @923001234567\n/schedule 25-05-2026 9:30am message @923001234567\n/schedule 30min message @923001234567 (in DM)\n/schedule 9am message @group (inside a group)\n/schedule 9am message @GroupName (from bot DM)' });
+    return;
+  }
 
-        const fullText = args.join(' ');
-        const targetMatch = fullText.match(/@(\S+)\s*$/);
-        if (!targetMatch) {
-          await sock.sendMessage(chat,{ text:'⚠️ Please specify a target.\nUse @number for a person, @group for this group (inside group only), or @GroupName from bot DM.' });
-          return;
-        }
-        const targetRaw = targetMatch[1];
-        const beforeTarget = fullText.substring(0,targetMatch.index).trim();
-        const beforeParts = beforeTarget.split(/\s+/);
+  const fullText = args.join(' ');
 
-        // try relative time format first (e.g. 30min, 1hr20min20sec broken into tokens)
-        const relTimeTokens = [];
-        let idx = 0;
-        while (idx<beforeParts.length&&beforeParts[idx].match(/^\d+(sec|min|hr)$/)) {
-          relTimeTokens.push(beforeParts[idx]);
-          idx++;
-        }
+  // find the LAST standalone @ token (number or "group" keyword)
+  // OR detect a trailing @groupname (possibly multi-word) by checking against known groups
+  const allGroups = db.prepare('SELECT chat_id,group_name FROM known_groups').all();
 
-        let sendAtDate = null;
-        let parseErr = null;
+  let targetRaw = null;
+  let targetIsGroupName = false;
+  let beforeTarget = fullText;
 
-        if (relTimeTokens.length>0) {
-          const parsedRel = parseTimeArgs(relTimeTokens);
-          if (parsedRel.error) {
-            parseErr = parsedRel.error;
-          } else {
-            sendAtDate = new Date(Date.now()+parsedRel.ms);
-          }
-        } else {
-          // absolute date/time format: [date] time message...
-          // try: first token = date (optional), then time token, rest = message
-          let dateTok = null, timeTok = null, msgStartIdx = 0;
-
-          // does token 0 look like a date (not a time)?
-          const looksLikeDate = (tok)=> tok && /^\d{1,2}(st|nd|rd|th)?([\/\-][a-z0-9]+)?([a-z]+)?(\d{2,4})?$/i.test(tok) && !/^(\d{1,2})(:\d{2})?(am|pm)$/i.test(tok);
-
-          if (beforeParts.length>=2 && parseTimeToken(beforeParts[1]) && parseDateToken(beforeParts[0])) {
-            dateTok = beforeParts[0];
-            timeTok = beforeParts[1];
-            msgStartIdx = 2;
-          } else if (beforeParts.length>=1 && parseTimeToken(beforeParts[0])) {
-            timeTok = beforeParts[0];
-            msgStartIdx = 1;
-          } else {
-            parseErr = `⚠️ Could not understand the time/date.\nTwo most common ways:\n*9:30am message @number*\n*25-05-2026 9:30am message @number*`;
-          }
-
-          if (!parseErr) {
-            const resolved = resolveScheduleDateTime(dateTok,timeTok,new Date());
-            if (resolved.error) parseErr = resolved.error;
-            else sendAtDate = resolved.date;
-          }
-
-          if (!parseErr) {
-            beforeParts.splice(0,msgStartIdx); // remove date/time tokens, rest is message
-          }
-        }
-
-        if (parseErr) {
-          await sock.sendMessage(chat,{ text:parseErr });
-          return;
-        }
-
-        const messageText = relTimeTokens.length>0
-          ? beforeParts.slice(relTimeTokens.length).join(' ').trim()
-          : beforeParts.join(' ').trim();
-
-        if (!messageText) {
-          await sock.sendMessage(chat,{ text:'⚠️ Please include a message to schedule.\nExample: /schedule 9:30am Good morning! @923001234567' });
-          return;
-        }
-
-        const schedulerRealJid = senderRealJid||(isDM?(msg.key.remoteJidAlt||chat):lid);
-        const schedulerNumber = (schedulerRealJid||'').split('@')[0];
-
-        // target resolution
-        if (targetRaw==='group') {
-          if (!isGroup) {
-            await sock.sendMessage(chat,{ text:'⚠️ @group can only be used inside a group chat.' });
-            return;
-          }
-          await refreshGroupName(sock,chat);
-          const groupRow = db.prepare('SELECT group_name FROM known_groups WHERE chat_id=?').get(chat);
-          const groupLabel = groupRow?.group_name||'this group';
-          await finalizeSchedule(sock,{
-            schedulerRealJid, schedulerName:senderName, schedulerNumber,
-            targetType:'group', targetJid:chat, targetLabel:groupLabel,
-            messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
-          });
-          return;
-        }
-
-        if (/^\d{7,15}$/.test(targetRaw)) {
-          // it's a phone number
-          const targetJid = `${targetRaw}@s.whatsapp.net`;
-          await finalizeSchedule(sock,{
-            schedulerRealJid, schedulerName:senderName, schedulerNumber,
-            targetType:'person', targetJid, targetLabel:targetRaw,
-            messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
-          });
-          return;
-        }
-
-        // otherwise treat as a group name lookup (from DM)
-        if (!isDM) {
-          await sock.sendMessage(chat,{ text:'⚠️ Inside a group, you can only schedule to @group or a person\'s @number, not another group by name.' });
-          return;
-        }
-        const matches = await findGroupMatches(targetRaw);
-        if (matches.length===0) {
-          await sock.sendMessage(chat,{ text:`⚠️ No group found matching "${targetRaw}". Make sure the bot is a member of that group.` });
-          return;
-        }
-        if (matches.length===1) {
-          await finalizeSchedule(sock,{
-            schedulerRealJid, schedulerName:senderName, schedulerNumber,
-            targetType:'group', targetJid:matches[0].chat_id, targetLabel:matches[0].group_name,
-            messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
-          });
-          return;
-        }
-        // multiple matches — show list
-        dmState[chat] = { flow:'schedule_pick_group', matches, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
-        const listText = matches.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
-        await sock.sendMessage(chat,{ text:`Found multiple groups matching "${targetRaw}":\n\n${listText}\n\nReply with the number of the group, or /cancel to abort.` });
+  // check for @group keyword at the end
+  const groupKeywordMatch = fullText.match(/@group\s*$/i);
+  if (groupKeywordMatch) {
+    targetRaw = 'group';
+    beforeTarget = fullText.substring(0,groupKeywordMatch.index).trim();
+  } else {
+    // check for @number at the end
+    const numberMatch = fullText.match(/@(\d{7,15})\s*$/);
+    if (numberMatch) {
+      targetRaw = numberMatch[1];
+      beforeTarget = fullText.substring(0,numberMatch.index).trim();
+    } else {
+      // check for @<multi-word group name> at the end — find @ then take everything after it
+      const atIdx = fullText.lastIndexOf('@');
+      if (atIdx===-1) {
+        await sock.sendMessage(chat,{ text:'⚠️ Please specify a target.\nUse @number for a person, @group for this group (inside group only), or @GroupName from bot DM.' });
         return;
       }
+      const candidateName = fullText.substring(atIdx+1).trim();
+      if (!candidateName) {
+        await sock.sendMessage(chat,{ text:'⚠️ Please specify a target.\nUse @number for a person, @group for this group (inside group only), or @GroupName from bot DM.' });
+        return;
+      }
+      targetRaw = candidateName;
+      targetIsGroupName = true;
+      beforeTarget = fullText.substring(0,atIdx).trim();
+    }
+  }
+
+  const beforeParts = beforeTarget.split(/\s+/);
+
+  // try relative time format first
+  const relTimeTokens = [];
+  let idx = 0;
+  while (idx<beforeParts.length&&beforeParts[idx].match(/^\d+(sec|min|hr)$/)) {
+    relTimeTokens.push(beforeParts[idx]);
+    idx++;
+  }
+
+  let sendAtDate = null;
+  let parseErr = null;
+
+  if (relTimeTokens.length>0) {
+    const parsedRel = parseTimeArgs(relTimeTokens);
+    if (parsedRel.error) {
+      parseErr = parsedRel.error;
+    } else {
+      sendAtDate = new Date(Date.now()+parsedRel.ms);
+    }
+  } else {
+    let dateTok = null, timeTok = null, msgStartIdx = 0;
+
+    if (beforeParts.length>=2 && parseTimeToken(beforeParts[1]) && parseDateToken(beforeParts[0])) {
+      dateTok = beforeParts[0];
+      timeTok = beforeParts[1];
+      msgStartIdx = 2;
+    } else if (beforeParts.length>=1 && parseTimeToken(beforeParts[0])) {
+      timeTok = beforeParts[0];
+      msgStartIdx = 1;
+    } else {
+      parseErr = `⚠️ Could not understand the time/date.\nTwo most common ways:\n*9:30am message @number*\n*25-05-2026 9:30am message @number*`;
+    }
+
+    if (!parseErr) {
+      const resolved = resolveScheduleDateTime(dateTok,timeTok,new Date());
+      if (resolved.error) parseErr = resolved.error;
+      else sendAtDate = resolved.date;
+    }
+
+    if (!parseErr) {
+      beforeParts.splice(0,msgStartIdx);
+    }
+  }
+
+  if (parseErr) {
+    await sock.sendMessage(chat,{ text:parseErr });
+    return;
+  }
+
+  const messageText = relTimeTokens.length>0
+    ? beforeParts.slice(relTimeTokens.length).join(' ').trim()
+    : beforeParts.join(' ').trim();
+
+  if (!messageText) {
+    await sock.sendMessage(chat,{ text:'⚠️ Please include a message to schedule.\nExample: /schedule 9:30am Good morning! @923001234567' });
+    return;
+  }
+
+  const schedulerRealJid = senderRealJid || msg.key.remoteJidAlt || (isDM?chat:lid);
+  const schedulerNumber = (schedulerRealJid||'').split('@')[0];
+
+  // ─── target resolution ──────────────────────────────────────────────────
+  if (targetRaw==='group'&&!targetIsGroupName) {
+    if (isGroup) {
+      // @group inside a group — schedule for THIS group directly
+      await refreshGroupName(sock,chat);
+      const groupRow = db.prepare('SELECT group_name FROM known_groups WHERE chat_id=?').get(chat);
+      const groupLabel = groupRow?.group_name||'this group';
+      await finalizeSchedule(sock,{
+        schedulerRealJid, schedulerName:senderName, schedulerNumber,
+        targetType:'group', targetJid:chat, targetLabel:groupLabel,
+        messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
+      });
+      return;
+    } else {
+      // @group from DM — show full list of all groups bot is in
+      await backfillAllGroupNames(sock);
+      const groups = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
+      if (groups.length===0) {
+        await sock.sendMessage(chat,{ text:'⚠️ The bot is not currently in any groups.' });
+        return;
+      }
+      dmState[chat] = { flow:'schedule_pick_group', matches:groups, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
+      const listText = groups.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
+      await sock.sendMessage(chat,{ text:`📋 *Groups I'm in:*\n\n${listText}\n\nReply with the number of the group to schedule for it, or /cancel to abort.` });
+      return;
+    }
+  }
+
+  if (!targetIsGroupName) {
+    // it's a phone number
+    const targetJid = `${targetRaw}@s.whatsapp.net`;
+    await finalizeSchedule(sock,{
+      schedulerRealJid, schedulerName:senderName, schedulerNumber,
+      targetType:'person', targetJid, targetLabel:targetRaw,
+      messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
+    });
+    return;
+  }
+
+  // targetIsGroupName — match against known groups (works in group or DM)
+  await backfillAllGroupNames(sock); // ensure freshest list before matching
+  const matches = await findGroupMatches(targetRaw);
+
+  if (matches.length===0) {
+    // no match — show full list to help them pick correct spelling
+    const allKnown = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
+    if (allKnown.length===0) {
+      await sock.sendMessage(chat,{ text:`⚠️ No group found matching "${targetRaw}", and the bot isn't in any groups yet.` });
+      return;
+    }
+    dmState[chat] = { flow:'schedule_pick_group', matches:allKnown, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
+    const listText = allKnown.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
+    await sock.sendMessage(chat,{ text:`⚠️ No exact match for "${targetRaw}". Here are all groups I'm in:\n\n${listText}\n\nReply with the number to pick one, or /cancel to abort.` });
+    return;
+  }
+  if (matches.length===1) {
+    await finalizeSchedule(sock,{
+      schedulerRealJid, schedulerName:senderName, schedulerNumber,
+      targetType:'group', targetJid:matches[0].chat_id, targetLabel:matches[0].group_name,
+      messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
+    });
+    return;
+  }
+  // multiple partial matches — show list
+  dmState[chat] = { flow:'schedule_pick_group', matches, schedulerName:senderName, messageText, sendAt:sendAtDate.getTime() };
+  const listText = matches.map((g,i)=>`${i+1}. ${g.group_name}`).join('\n');
+  await sock.sendMessage(chat,{ text:`Found multiple groups matching "${targetRaw}":\n\n${listText}\n\nReply with the number of the group, or /cancel to abort.` });
+  return;
+}
 
       // ─── MUTE COMMANDS ────────────────────────────────────────────────────────
       if (cmd==='/mute') {
