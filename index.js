@@ -88,6 +88,25 @@ db.exec(`
   );
 `);
 
+// ─── SCHEMA MIGRATION ──────────────────────────────────────────────────────────
+// CREATE TABLE IF NOT EXISTS does NOT alter an already-existing table's columns.
+// If ask_threads was created on a previous deploy before this column existed,
+// it needs to be added explicitly here, or every read/write referencing it
+// will throw a silent SQL error ("no such column") that breaks /here ask
+// continuation with zero visible bot response.
+try {
+  db.prepare('ALTER TABLE ask_threads ADD COLUMN all_bot_msg_ids TEXT').run();
+  console.log('[Migration] Added all_bot_msg_ids column to ask_threads');
+} catch(e) {
+  // column already exists — expected on fresh installs or already-migrated DBs
+}
+try {
+  db.prepare('ALTER TABLE ask_chains ADD COLUMN last_bot_msg_id TEXT').run();
+  console.log('[Migration] Added last_bot_msg_id column to ask_chains');
+} catch(e) {
+  // column already exists — expected on fresh installs or already-migrated DBs
+}
+
 const insertMsg = db.prepare(`
   INSERT INTO messages (chat_id,sender_id,sender_name,text,timestamp)
   VALUES (?,?,?,?,?)
@@ -1476,7 +1495,7 @@ async function startBot() {
             `*/english* — reply to a message to translate it\n\n`+
             `*/roast @person* — roast someone based on their messages\n`+
             `*/roast* — reply to a message to roast based on it\n\n`+
-            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group)\n`+
+            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group — answers always go to DM)\n`+
             `*/here ask question* — ask AI in this group (reply to bot's answer to continue the chat)\n\n`+
             `*/remind 10min do homework* — get a reminder\n\n`+
             `*/schedule 9:30am message @923001234567* — schedule a message\n`+
@@ -2017,8 +2036,11 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           return;
         }
 
-        appendAskChain(chainOwnerJid, requestedStep, question, answer);
-        await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
+        const sentMsg = await sendDMWithId(sock,lid,senderName,chat,`🤖 ${answer}`);
+        if (sentMsg) {
+          const botMsgId = sentMsg?.key?.id||null;
+          appendAskChain(chainOwnerJid, requestedStep, question, answer, botMsgId);
+        }
         return;
       }
 
