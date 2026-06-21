@@ -86,6 +86,13 @@ db.exec(`
     updated_at INTEGER,
     PRIMARY KEY (chat_id, participant_id)
   );
+  CREATE TABLE IF NOT EXISTS stale_thread_msgs (
+    chat_id TEXT,
+    participant_id TEXT,
+    bot_msg_id TEXT,
+    created_at INTEGER,
+    PRIMARY KEY (chat_id, participant_id, bot_msg_id)
+  );
 `);
 
 // ─── SCHEMA MIGRATION ──────────────────────────────────────────────────────────
@@ -396,6 +403,26 @@ function buildAskMessages(history, newQuestion) {
 // ─── /HERE ASK THREAD SYSTEM (group-only, continued via reply to bot's message) ──────────
 
 function startAskThread(chatId, participantId, question, answer, botMsgId) {
+  // Archive the PREVIOUS thread's bot message id (if any) into stale_thread_msgs
+  // before resetting, so a reply to that old message can still be correctly
+  // identified later and shown the "you started a new chat" warning.
+  const previous = db.prepare('SELECT last_bot_msg_id FROM ask_threads WHERE chat_id=? AND participant_id=?').get(chatId, participantId);
+  if (previous?.last_bot_msg_id) {
+    db.prepare(`
+      INSERT OR IGNORE INTO stale_thread_msgs (chat_id,participant_id,bot_msg_id,created_at)
+      VALUES (?,?,?,?)
+    `).run(chatId, participantId, previous.last_bot_msg_id, Date.now());
+    // cap to the most recent 10 stale entries per person per chat, to avoid unbounded growth
+    const excess = db.prepare(`
+      SELECT bot_msg_id FROM stale_thread_msgs WHERE chat_id=? AND participant_id=?
+      ORDER BY created_at DESC LIMIT -1 OFFSET 10
+    `).all(chatId, participantId);
+    for (const row of excess) {
+      db.prepare('DELETE FROM stale_thread_msgs WHERE chat_id=? AND participant_id=? AND bot_msg_id=?')
+        .run(chatId, participantId, row.bot_msg_id);
+    }
+  }
+
   const history = [{ q: question, a: answer }];
   db.prepare(`
     INSERT OR REPLACE INTO ask_threads (chat_id,participant_id,last_bot_msg_id,history,updated_at)
@@ -403,20 +430,24 @@ function startAskThread(chatId, participantId, question, answer, botMsgId) {
   `).run(chatId, participantId, botMsgId, JSON.stringify(history), Date.now());
 }
 
+function isStaleThreadMsg(chatId, participantId, botMsgId) {
+  return !!db.prepare('SELECT bot_msg_id FROM stale_thread_msgs WHERE chat_id=? AND participant_id=? AND bot_msg_id=?')
+    .get(chatId, participantId, botMsgId);
+}
+
 function getAskThread(chatId, participantId) {
   const row = db.prepare('SELECT * FROM ask_threads WHERE chat_id=? AND participant_id=?').get(chatId, participantId);
   if (!row) return null;
-  return { ...row, history: JSON.parse(row.history), all_bot_msg_ids: row.all_bot_msg_ids ? JSON.parse(row.all_bot_msg_ids) : [] };
+  return { ...row, history: JSON.parse(row.history) };
 }
 
 function appendAskThread(chatId, participantId, question, answer, botMsgId) {
   const thread = getAskThread(chatId, participantId);
   if (!thread) return null;
   thread.history.push({ q: question, a: answer });
-  if (botMsgId) thread.all_bot_msg_ids.push(botMsgId);
   db.prepare(`
-    UPDATE ask_threads SET last_bot_msg_id=?,history=?,all_bot_msg_ids=?,updated_at=? WHERE chat_id=? AND participant_id=?
-  `).run(botMsgId, JSON.stringify(thread.history), JSON.stringify(thread.all_bot_msg_ids), Date.now(), chatId, participantId);
+    UPDATE ask_threads SET last_bot_msg_id=?,history=?,updated_at=? WHERE chat_id=? AND participant_id=?
+  `).run(botMsgId, JSON.stringify(thread.history), Date.now(), chatId, participantId);
   return thread;
 }
 
@@ -1107,21 +1138,17 @@ async function startBot() {
               return;
             }
           } else {
-            // Not the current thread's latest message. Check if the quoted message
-            // was sent by the BOT itself (a stale /here ask answer from before a reset).
-            // If it was sent by a regular group member, this reply has nothing to do
-            // with the thread system at all — fall through, don't interfere with normal chat.
-            const botNumber = sock.user?.id?.split(':')[0];
-            const quotedSenderNumber = quotedParticipant ? quotedParticipant.split('@')[0] : null;
-            const quotedWasFromBot = quotedSenderNumber && botNumber && quotedSenderNumber===botNumber;
-            if (quotedWasFromBot) {
+            // Not the current thread's latest message. Check if it matches a previous
+            // bot message that was archived when this thread was last reset.
+            const isStale = isStaleThreadMsg(chat, lid, quotedStanzaId);
+            if (isStale) {
               await sock.sendMessage(chat,{
                 text:`@${senderName} ⚠️ You started a new chat with */here ask*. You can't access the previous one now.`,
                 mentions:[lid]
               });
               return;
             }
-            // else: quoted message was from a regular person — unrelated reply, fall through silently
+            // else: quoted message is unrelated to this thread system entirely — fall through silently
           }
         }
       }
@@ -1565,8 +1592,8 @@ async function startBot() {
             return;
           }
           const prefix = result.isMumbled
-            ? `🏙️ *Transcript* _(audio was unclear in parts)_:\n\n`
-            : `🏙️ *Transcript:*\n\n`;
+            ? `📃 *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `📃 *Transcript:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
           console.error('Transcribe error:', e);
@@ -1614,8 +1641,8 @@ RULES:
             return;
           }
           const prefix = result.isMumbled
-            ? `🏙️ *Voice note summary* _(audio unclear in parts)_:\n\n`
-            : `🏙️ *Voice note summary:*\n\n`;
+            ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
+            : `🎤 *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
