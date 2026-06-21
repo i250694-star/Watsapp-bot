@@ -221,6 +221,7 @@ const groq = {
 };
 
 const dmState = {};
+const groupCancelState = {}; // keyed by `${chatId}|${lid}` — tracks /cancel number-pick state for group usage
 let sockRef = null;
 const scheduledTimers = {}; // id -> timeout handle
 
@@ -320,7 +321,7 @@ function parseTimeArgs(args) {
 async function summarize(rows,groq) {
   if (!rows||rows.length===0) return null;
   const txt = rows.map(r=>`${r.sender_name}: ${r.text}`).join('\n');
-  const bulletCount = rows.length<=5 ? 2 : rows.length<=15 ? 3 : rows.length<=30 ? 4 : 6;
+  const bulletCount = rows.length<=5 ? 2 : rows.length<=15 ? 3 : rows.length<=30 ? 4 : rows.length<=75 ? 6 : rows.length<=150 ? 9 : rows.length<=300 ? 12 : 15;
   const res = await groq.chat.completions.create({
     messages:[
       {
@@ -1121,6 +1122,32 @@ async function startBot() {
 
       const trimmedText = text.trim();
 
+      // ─── /CANCEL group number-pick (must reply/quote the bot's list message) ──────
+      if (isGroup && !msg.key.fromMe) {
+        const groupStateKey = `${chat}|${lid}`;
+        const cancelState = groupCancelState[groupStateKey];
+        if (cancelState && quotedStanzaId && cancelState.listMsgId === quotedStanzaId) {
+          if (trimmedText.toLowerCase()==='/cancel') {
+            delete groupCancelState[groupStateKey];
+            await sock.sendMessage(chat,{ text:`@${senderName} ❌ Cancellation aborted.`, mentions:[lid] });
+            return;
+          }
+          const num = parseInt(trimmedText);
+          if (!isNaN(num) && num>=1 && num<=cancelState.rows.length) {
+            const row = cancelState.rows[num-1];
+            db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
+            if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
+            delete groupCancelState[groupStateKey];
+            await sock.sendMessage(chat,{ text:`@${senderName} ✅ Scheduled message #${num} to ${row.target_label} has been cancelled.`, mentions:[lid] });
+            return;
+          }
+          // they replied to the correct list message, but with something that isn't
+          // a valid number — guide them rather than silently falling through.
+          await sock.sendMessage(chat,{ text:`@${senderName} ⚠️ Please reply with a valid number between 1 and ${cancelState.rows.length}, or type /cancel to abort.`, mentions:[lid] });
+          return;
+        }
+      }
+
       // ─── /HERE ASK THREAD CONTINUATION (reply to bot's previous group answer) ────
       // This must run BEFORE the slash-command gate since a continuation reply has no leading "/".
       if (isGroup && !msg.key.fromMe && quotedStanzaId) {
@@ -1210,7 +1237,8 @@ async function startBot() {
 
       // ─── CANCEL (no reply — show list; DM case is handled earlier already) ──────
       if (cmd==='/cancel') {
-        await showCancelList(sock,senderRealJid||lid,chat);
+        const groupStateKey = isGroup ? `${chat}|${lid}` : null;
+        await showCancelList(sock,senderRealJid||lid,chat,groupStateKey);
         return;
       }
 
@@ -1644,8 +1672,8 @@ async function startBot() {
             return;
           }
           const prefix = result.isMumbled
-            ? `📃 *Transcript* _(audio was unclear in parts)_:\n\n`
-            : `📃 *Transcript:*\n\n`;
+            ? `📝 *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `📝 *Transcript:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
           console.error('Transcribe error:', e);
@@ -1693,7 +1721,7 @@ RULES:
             return;
           }
           const prefix = result.isMumbled
-            ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
+            ? `🎤*Voice note summary* _(audio unclear in parts)_:\n\n`
             : `🎤 *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
@@ -1925,7 +1953,7 @@ RULES:
             await sock.sendMessage(chat,{ text:'⚠️ Invalid number format.\nExamples:\n/summarize 10\n/summarize @person 20' });
             return;
           }
-          count = Math.min(parsed,100);
+          count = Math.min(parsed,500);
         }
         const invalidArg = effectiveParts.find((p,i)=>i>0&&!p.startsWith('@')&&isNaN(parseInt(p)));
         if (invalidArg) {
@@ -1945,7 +1973,7 @@ RULES:
             const ls = db.prepare('SELECT last_msg_id FROM last_summarized WHERE user_id=? AND chat_id=?')
               .get(senderId,chat);
             const sinceId = ls?.last_msg_id||0;
-            rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND id>? ORDER BY id ASC LIMIT 100')
+            rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? AND id>? ORDER BY id ASC LIMIT 500')
               .all(chat,mentionedJid,sinceId);
             const nm = rows[0]?.sender_name||'that person';
             header = `📋 Summary of ${nm}'s messages since your last summary:`;
@@ -1960,7 +1988,7 @@ RULES:
             const ls = db.prepare('SELECT last_msg_id FROM last_summarized WHERE user_id=? AND chat_id=?')
               .get(senderId,chat);
             const sinceId = ls?.last_msg_id||0;
-            rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 100')
+            rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 500')
               .all(chat,sinceId);
             header = `📋 Summary of messages since your last summary:`;
           }
@@ -2275,15 +2303,21 @@ async function finalizeSchedule(sock,opts) {
   }
 }
 
-async function showCancelList(sock,schedulerRealJid,chat) {
+async function showCancelList(sock,schedulerRealJid,chat,groupStateKey) {
   const rows = db.prepare("SELECT * FROM scheduled_messages WHERE scheduler_real_jid=? AND status='pending' ORDER BY send_at ASC").all(schedulerRealJid);
   if (!rows||rows.length===0) {
     await sock.sendMessage(chat,{ text:'ℹ️ You have no pending scheduled messages to cancel.' });
     return;
   }
   const lines = rows.map((r,i)=>`${i+1}. To *${r.target_label}* at ${formatScheduleDate(new Date(r.send_at))}\n   "${r.message_text.substring(0,50)}${r.message_text.length>50?'...':''}"`).join('\n\n');
-  await sock.sendMessage(chat,{ text:`📅 *Select a message to cancel:*\n\n${lines}\n\nReply with the number to cancel it.` });
-  if (chat.endsWith('@s.whatsapp.net')) {
+  const listText = groupStateKey
+    ? `📅 *Select a message to cancel:*\n\n${lines}\n\n*Reply to this message* with the number to cancel it.`
+    : `📅 *Select a message to cancel:*\n\n${lines}\n\nReply with the number to cancel it.`;
+  const sentMsg = await sock.sendMessage(chat,{ text:listText });
+  if (groupStateKey) {
+    const listMsgId = sentMsg?.key?.id||null;
+    groupCancelState[groupStateKey] = { rows, listMsgId };
+  } else if (chat.endsWith('@s.whatsapp.net')) {
     dmState[chat] = { flow:'cancel_pick', rows };
   }
 }
