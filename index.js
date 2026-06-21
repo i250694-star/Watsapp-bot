@@ -266,6 +266,22 @@ async function resolveJidsInText(text, sock) {
   return resolved;
 }
 
+// Resolves a bare phone number (no @, no domain) to a known display name from
+// the messages table, falling back to the number itself if no name is known yet.
+// Used anywhere a raw number would otherwise leak into bot-facing text
+// (e.g. schedule confirmations, target labels).
+function resolveNumberToName(number) {
+  if (!number) return number;
+  try {
+    const row = db.prepare(
+      'SELECT sender_name FROM messages WHERE sender_id LIKE ? ORDER BY id DESC LIMIT 1'
+    ).get(`%${number}%`);
+    return row?.sender_name || number;
+  } catch(e) {
+    return number;
+  }
+}
+
 function parseCount(str) {
   if (!str) return null;
   const n = parseInt(str);
@@ -952,13 +968,14 @@ async function startBot() {
         if (!trimmed.startsWith('/') && quotedStanzaId) {
           const chain = getAskChain(realJid);
           if (chain && chain.chat_id===chat && chain.last_bot_msg_id===quotedStanzaId) {
-            const followUpQuestion = trimmed;
+            const followUpQuestion = await resolveJidsInText(trimmed, sock);
             if (followUpQuestion.length>=2) {
               const askMessages = buildAskMessages(chain.history, followUpQuestion);
               try {
                 const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
-                const answer = res.choices[0].message.content;
+                let answer = res.choices[0].message.content;
                 if (answer && answer.trim()) {
+                  answer = await resolveJidsInText(answer, sock);
                   const sentMsg = await sock.sendMessage(realJid,{ text:`🤖 ${answer}` });
                   const newBotMsgId = sentMsg?.key?.id||null;
                   appendAskChain(realJid, chain.chain_step, followUpQuestion, answer, newBotMsgId);
@@ -1121,13 +1138,14 @@ async function startBot() {
           }
           if (existingThread.last_bot_msg_id === quotedStanzaId) {
             // valid continuation — replying to the MOST RECENT bot answer in this thread
-            const followUpQuestion = trimmedText;
+            const followUpQuestion = await resolveJidsInText(trimmedText, sock);
             if (followUpQuestion && followUpQuestion.length>=2) {
               const askMessages = buildAskMessages(existingThread.history, followUpQuestion);
               try {
                 const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
-                const answer = res.choices[0].message.content;
+                let answer = res.choices[0].message.content;
                 if (answer && answer.trim()) {
+                  answer = await resolveJidsInText(answer, sock);
                   const sentMsg = await sock.sendMessage(chat,{ text:`🤖 ${answer}`, mentions:[lid] });
                   const newBotMsgId = sentMsg?.key?.id||null;
                   if (newBotMsgId) appendAskThread(chat, lid, followUpQuestion, answer, newBotMsgId);
@@ -1224,14 +1242,29 @@ async function startBot() {
         let targetRaw = null;
         let targetIsGroupName = false;
         let beforeTarget = fullText;
+        let mentionedTargetJid = null; // set when a REAL WhatsApp @mention (tap-to-tag) is used
 
         const groupKeywordMatch = fullText.match(/@group\s*$/i);
         if (groupKeywordMatch) {
           targetRaw = 'group';
           beforeTarget = fullText.substring(0,groupKeywordMatch.index).trim();
+        } else if (mentionedJid) {
+          // A real WhatsApp mention was used (tapped from the suggestion list).
+          // mentionedJid is the correct, verified JID from WhatsApp itself — use it
+          // directly instead of regex-parsing the displayed number, since the
+          // displayed number can be a @lid-style internal id that is NOT a valid
+          // phone number to glue "@s.whatsapp.net" onto.
+          const mentionDisplayMatch = fullText.match(/@(\d{5,})\s*$/);
+          targetRaw = mentionDisplayMatch ? mentionDisplayMatch[1] : mentionedJid.split('@')[0];
+          mentionedTargetJid = mentionedJid;
+          beforeTarget = mentionDisplayMatch
+            ? fullText.substring(0,mentionDisplayMatch.index).trim()
+            : fullText.substring(0,fullText.lastIndexOf('@')).trim();
         } else {
           const numberMatch = fullText.match(/@(\d{7,15})\s*$/);
           if (numberMatch) {
+            // Manually typed number (not a real tap-to-mention) — treat as a plain
+            // phone number, which is the only case where gluing @s.whatsapp.net is valid.
             targetRaw = numberMatch[1];
             beforeTarget = fullText.substring(0,numberMatch.index).trim();
           } else {
@@ -1343,10 +1376,29 @@ async function startBot() {
         }
 
         if (!targetIsGroupName) {
-          const targetJid = `${targetRaw}@s.whatsapp.net`;
+          // Prefer the REAL JID from a verified WhatsApp mention. Only fall back to
+          // gluing "@s.whatsapp.net" onto a raw number for manually-typed numbers,
+          // which is the only case where that construction is actually valid.
+          // If the mention is a @lid (group-scoped identifier), try resolving it to
+          // the real @s.whatsapp.net JID, since @lid ids are not always valid as a
+          // standalone DM target outside the group context they were seen in.
+          let targetJid = mentionedTargetJid || `${targetRaw}@s.whatsapp.net`;
+          if (mentionedTargetJid && mentionedTargetJid.endsWith('@lid')) {
+            const resolvedReal = getActivatedJid(mentionedTargetJid);
+            if (resolvedReal) {
+              targetJid = resolvedReal;
+            } else {
+              // No known real JID for this @lid yet — scheduling would silently fail.
+              await sock.sendMessage(chat,{
+                text:`⚠️ I don't have a reliable way to message that person directly yet (their number isn't known to me). Ask them to send *Activate* to my DM first, then try scheduling again.`
+              });
+              return;
+            }
+          }
+          const resolvedTargetLabel = resolveNumberToName(targetRaw);
           await finalizeSchedule(sock,{
             schedulerRealJid, schedulerName:senderName, schedulerNumber,
-            targetType:'person', targetJid, targetLabel:targetRaw,
+            targetType:'person', targetJid, targetLabel:resolvedTargetLabel,
             messageText, sendAt:sendAtDate.getTime(), confirmChatJid:chat
           });
           return;
@@ -2028,7 +2080,8 @@ RULES:
 
       // /ask
       if (cmd==='/ask') {
-        const question = effectiveParts.slice(1).join(' ').trim();
+        const rawQuestion = effectiveParts.slice(1).join(' ').trim();
+        const question = await resolveJidsInText(rawQuestion, sock);
         if (!question) {
           await sock.sendMessage(chat,{ text:'⚠️ Please provide a question.\nExample: /ask what is photosynthesis' });
           return;
@@ -2054,11 +2107,12 @@ RULES:
           ],
           model:'llama-3.3-70b-versatile',
         });
-        const answer = res.choices[0].message.content;
+        let answer = res.choices[0].message.content;
         if (!answer||!answer.trim()) {
           await sock.sendMessage(chat,{ text:'⚠️ Could not get an answer. Please try again.' });
           return;
         }
+        answer = await resolveJidsInText(answer, sock); // safety net: catch any raw numbers the model may have echoed
 
         if (replyInGroup) {
           // ─── /here ask: starts a fresh THREAD for this person in this group ──────
@@ -2083,7 +2137,8 @@ RULES:
           return;
         }
         const requestedStep = parseInt(cmd.replace('/ask',''));
-        const question = effectiveParts.slice(1).join(' ').trim();
+        const rawQuestion = effectiveParts.slice(1).join(' ').trim();
+        const question = await resolveJidsInText(rawQuestion, sock);
 
         if (!question) {
           await sock.sendMessage(chat,{ text:`⚠️ Please provide a question.\nExample: ${cmd} continuing question` });
@@ -2117,11 +2172,12 @@ RULES:
 
         const askMessages = buildAskMessages(chain.history, question);
         const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
-        const answer = res.choices[0].message.content;
+        let answer = res.choices[0].message.content;
         if (!answer||!answer.trim()) {
           await sock.sendMessage(chat,{ text:'⚠️ Could not get an answer. Please try again.' });
           return;
         }
+        answer = await resolveJidsInText(answer, sock);
 
         const sentMsg = await sendDMWithId(sock,lid,senderName,chat,`🤖 ${answer}`);
         if (sentMsg) {
