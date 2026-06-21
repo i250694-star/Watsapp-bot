@@ -397,11 +397,10 @@ function buildAskMessages(history, newQuestion) {
 
 function startAskThread(chatId, participantId, question, answer, botMsgId) {
   const history = [{ q: question, a: answer }];
-  const allBotMsgIds = botMsgId ? [botMsgId] : [];
   db.prepare(`
-    INSERT OR REPLACE INTO ask_threads (chat_id,participant_id,last_bot_msg_id,history,all_bot_msg_ids,updated_at)
-    VALUES (?,?,?,?,?,?)
-  `).run(chatId, participantId, botMsgId, JSON.stringify(history), JSON.stringify(allBotMsgIds), Date.now());
+    INSERT OR REPLACE INTO ask_threads (chat_id,participant_id,last_bot_msg_id,history,updated_at)
+    VALUES (?,?,?,?,?)
+  `).run(chatId, participantId, botMsgId, JSON.stringify(history), Date.now());
 }
 
 function getAskThread(chatId, participantId) {
@@ -1107,16 +1106,23 @@ async function startBot() {
               }
               return;
             }
-          } else if (existingThread.all_bot_msg_ids && existingThread.all_bot_msg_ids.includes(quotedStanzaId)) {
-            // they replied to an OLDER bot message from a thread that's since moved on / been reset
-            await sock.sendMessage(chat,{
-              text:`@${senderName} ⚠️ You started a new chat with */here ask*. You can't access the previous one now.`,
-              mentions:[lid]
-            });
-            return;
+          } else {
+            // Not the current thread's latest message. Check if the quoted message
+            // was sent by the BOT itself (a stale /here ask answer from before a reset).
+            // If it was sent by a regular group member, this reply has nothing to do
+            // with the thread system at all — fall through, don't interfere with normal chat.
+            const botNumber = sock.user?.id?.split(':')[0];
+            const quotedSenderNumber = quotedParticipant ? quotedParticipant.split('@')[0] : null;
+            const quotedWasFromBot = quotedSenderNumber && botNumber && quotedSenderNumber===botNumber;
+            if (quotedWasFromBot) {
+              await sock.sendMessage(chat,{
+                text:`@${senderName} ⚠️ You started a new chat with */here ask*. You can't access the previous one now.`,
+                mentions:[lid]
+              });
+              return;
+            }
+            // else: quoted message was from a regular person — unrelated reply, fall through silently
           }
-          // else: they replied to something unrelated (their own message, someone else's, etc.)
-          // — fall through silently, this is not a thread-continuation attempt at all
         }
       }
 
@@ -1708,13 +1714,9 @@ RULES:
         let roastMaterial = null;
         let roastMentions = [];
 
-        if (quotedRoastText&&quotedRoastParticipant) {
-          const nameRow = db.prepare('SELECT sender_name FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 1')
-            .get(chat,quotedRoastParticipant);
-          roastName = nameRow?.sender_name||'this person';
-          roastMaterial = `They said: "${quotedRoastText}"`;
-          roastMentions = [quotedRoastParticipant];
-        } else if (mentionedJid) {
+        if (mentionedJid) {
+          // @person mention always takes priority — even if this command was ALSO sent as a reply,
+          // the reply target is ignored when an explicit @mention is present.
           const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20')
             .all(chat,mentionedJid);
           if (!rows||rows.length===0) {
@@ -1725,6 +1727,12 @@ RULES:
           roastName = rows[0]?.sender_name||'this person';
           roastMaterial = rows.map(r=>r.text).join('\n');
           roastMentions = [mentionedJid];
+        } else if (quotedRoastText&&quotedRoastParticipant) {
+          const nameRow = db.prepare('SELECT sender_name FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 1')
+            .get(chat,quotedRoastParticipant);
+          roastName = nameRow?.sender_name||'this person';
+          roastMaterial = `They said: "${quotedRoastText}"`;
+          roastMentions = [quotedRoastParticipant];
         } else {
           await sock.sendMessage(chat,{ text:'⚠️ Please mention someone to roast or reply to their message.\nExamples:\n/roast @person\nor reply to a message with /roast' });
           return;
@@ -1774,6 +1782,58 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           await sock.sendMessage(chat,{ text:'⚠️ /summarize only works in group chats.' });
           return;
         }
+
+        // ─── Reply-to-message summarize: summarize ONLY that one message ──────────
+        const quotedSummarizeMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
+        const quotedSummarizeText = quotedSummarizeMsg
+          ? (quotedSummarizeMsg.conversation||quotedSummarizeMsg.extendedTextMessage?.text||quotedSummarizeMsg.imageMessage?.caption||quotedSummarizeMsg.videoMessage?.caption||null)
+          : null;
+        if (quotedSummarizeText && quotedSummarizeText.trim()) {
+          const originalLen = quotedSummarizeText.trim().length;
+          if (originalLen < 40) {
+            // too short to meaningfully shrink further — just say so instead of forcing a "summary" that's the same length
+            await deliver(sock,lid,senderName,chat,'ℹ️ That message is already short enough — nothing meaningful to summarize.',replyInGroup);
+            return;
+          }
+          const targetWords = Math.max(5, Math.floor(quotedSummarizeText.trim().split(/\s+/).length / 2));
+          try {
+            const res = await groq.chat.completions.create({
+              messages:[
+                {
+                  role:'system',
+                  content:`You are summarizing a single WhatsApp message. The summary MUST be noticeably shorter than the original — aim for roughly ${targetWords} words.
+RULES:
+- Capture only the core point, drop filler and repetition
+- Write in plain text, no markdown
+- Keep it in the same general language style as the original (English/Roman Urdu/Urdu)
+- Do not add anything not present in the original message
+- Do not exceed the original message's length under any circumstance`
+                },
+                { role:'user', content:quotedSummarizeText.trim() }
+              ],
+              model:'llama-3.3-70b-versatile',
+            });
+            const shortSummary = res.choices[0].message.content?.trim();
+            if (!shortSummary) {
+              await deliver(sock,lid,senderName,chat,'⚠️ Could not summarize that message. Please try again.',replyInGroup);
+              return;
+            }
+            // safety net: guarantee the summary is actually shorter than the original,
+            // in case the model didn't fully comply with the length instruction.
+            let finalSummary = shortSummary;
+            if (finalSummary.length >= originalLen) {
+              const words = finalSummary.split(/\s+/);
+              const halfWords = Math.max(5, Math.floor(words.length/2));
+              finalSummary = words.slice(0, halfWords).join(' ') + '...';
+            }
+            await deliver(sock,lid,senderName,chat,`📋 Summary of that message:\n\n${finalSummary}`,replyInGroup);
+          } catch(e) {
+            console.error('Reply-summarize error:',e);
+            await deliver(sock,lid,senderName,chat,'⚠️ Could not summarize that message. Please try again.',replyInGroup);
+          }
+          return;
+        }
+
         const numArgStr = effectiveParts.find((p,i)=>i>0&&!p.startsWith('@')&&p.match(/^-?\d+$/));
         let count = null;
         if (numArgStr) {
