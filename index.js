@@ -1602,9 +1602,9 @@ sock.ev.on('group-participants.update', async (update) => {
       if (cmd==='/help') {
         await sock.sendMessage(chat,{
           text:
-            `╔══════════════════════╗\n` +
-            `       🤖 *JAY11 BOT*      \n` +
-            `╚══════════════════════╝\n` +
+            `╔════════════════════╗\n` +
+            `     🤖 *JAY11 BOT*      \n` +
+            `╚════════════════════╝\n` +
             `\n` +
             `📋 *SUMMARIZE*\n` +
             `┣ /summarize — since last summary\n` +
