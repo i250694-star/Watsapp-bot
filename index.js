@@ -843,29 +843,37 @@ async function startBot() {
 
   sock.ev.on('creds.update',saveCreds);
 
-  sock.ev.on('group-participants.update', async (update) => {
+sock.ev.on('group-participants.update', async (update) => {
     try {
       const { id, participants, action } = update;
       const botJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
       if (action === 'add' && participants.includes(botJid)) {
         await refreshGroupName(sock,id);
         await sock.sendMessage(id, {
-          text: `👋 *Hey everyone!* Thanks for adding me!\n\n` +
-            `I'm a smart group assistant. You can call me as CatBot 🐱. Here's what I can do:\n\n` +
-            `📋 */summarize* — summarize recent messages\n` +
-            `📊 */stats* — see who's been most active\n` +
-            `🔍 */find @person keyword* — search someone's messages\n` +
-            `🎙️ */voicenote* — reply to a voice note for a summary\n` +
-            `🌐 */english @person 5* — translate messages to English\n` +
-            `🔥 */roast @person* — roast someone in group😈\n` +
-            `⏰ */schedule* — schedule a message for later\n` +
-            `🤖 */ask question* — ask me anything\n\n` +
-            `Type */help* to see all commands with full details.\n` +
-            `💡 Send *Activate* to my DM first to receive results privately.`
+          text: `👋 *Hey everyone!* I'm *Jay11* — your smart group bot! 🤖\n\n` +
+            `I can summarize chats, transcribe voice notes, roast people, translate messages, find old messages, set reminders, and a lot more.\n\n` +
+            `Type */help* to see everything I can do.\n\n` +
+            `💡 Send *Activate* to my DM to receive results privately.`
         });
       }
     } catch (e) {
       console.error('Group join intro error:', e);
+    }
+  });
+
+  sock.ev.on('groups.upsert', async (groups) => {
+    try {
+      for (const group of groups) {
+        updateKnownGroup(group.id, group.subject);
+        await sock.sendMessage(group.id, {
+          text: `👋 *Hey everyone!* I'm *Jay11* — your smart group bot! 🤖\n\n` +
+            `I can summarize chats, transcribe voice notes, roast people, translate messages, find old messages, set reminders, and a lot more.\n\n` +
+            `Type */help* to see everything I can do.\n\n` +
+            `💡 Send *Activate* to my DM to receive results privately.`
+        });
+      }
+    } catch (e) {
+      console.error('Group create intro error:', e);
     }
   });
 
