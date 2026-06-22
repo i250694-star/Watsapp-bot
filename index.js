@@ -1650,7 +1650,7 @@ sock.ev.on('group-participants.update', async (update) => {
             `┣ /allscheduled — see pending messages\n` +
             `┗ /cancel — cancel a scheduled message\n` +
             `\n` +
-            ` Can use this command both in group and bot's DM\n `
+            ` Can use this command both in group and bot's DM\n `+
             `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
             `💡 Add */here* before any command to get\n` +
             `   results in group instead of DM\n` +
