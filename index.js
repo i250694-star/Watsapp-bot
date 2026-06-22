@@ -1606,6 +1606,8 @@ sock.ev.on('group-participants.update', async (update) => {
             `     🤖 *JAY11 BOT*      \n` +
             `╚════════════════════╝\n` +
             `\n` +
+            `🔑 *First time* using the bot? Send *Activate* to my DM \n` +
+            ` to get started and unlock private results!.`
             `📋 *SUMMARIZE*\n` +
             `┣ /summarize — since last summary\n` +
             `┣ /summarize 20 — last 20 messages\n` +
@@ -1656,8 +1658,7 @@ sock.ev.on('group-participants.update', async (update) => {
             `   results in group instead of DM\n` +
             `   _Example: /here summarize 20_\n` +
             `\n` +
-            `🔑 Send *Activate* to my DM to receive\n` +
-            `   results privately.`
+
         });
         return;
       }
