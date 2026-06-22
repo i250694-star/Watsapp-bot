@@ -1598,34 +1598,64 @@ sock.ev.on('group-participants.update', async (update) => {
         return;
       }
 
-      // /help
+// /help
       if (cmd==='/help') {
         await sock.sendMessage(chat,{
-          text:`🤖 *Available Commands:*\n\n`+
-            `*/summarize* — summarize messages since your last summary\n`+
-            `*/summarize 20* — summarize last 20 messages\n`+
-            `*/summarize @person* — summarize that person's messages\n`+
-            `*/summarize @person 20* — summarize that person's last 20 messages\n\n`+
-            `*/find @person 10* — show last 10 messages from that person\n`+
-            `*/find @person keyword* — find messages containing a keyword\n\n`+
-            `*/stats* — message activity in last 24 hours\n`+
-            `*/stats @person* — activity of a specific person\n\n`+
-            `*/voicenote* — reply to a voice note to get a summary\n`+
-            `*/transcribe* — reply to a voice note for raw transcript\n\n`+
-            `*/english @person 5* — translate messages to English\n`+
-            `*/english* — reply to a message to translate it\n\n`+
-            `*/roast @person* — roast someone based on their messages\n`+
-            `*/roast* — reply to a message to roast based on it\n\n`+
-            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group — answers always go to DM)\n`+
-            `*/here ask question* — ask AI in this group (reply to bot's answer to continue the chat)\n\n`+
-            `*/remind 10min do homework* — get a reminder\n\n`+
-            `*/schedule 9:30am message @923001234567* — schedule a message\n`+
-            `*/schedule 25-05-2026 9:30am message @923001234567* — schedule for a date\n`+
-            `*/schedule 9am message @group* — schedule to this group (inside group)\n`+
-            `*/allscheduled* — see your pending scheduled messages\n`+
-            `*/cancel* — cancel a scheduled message (reply to confirmation or pick from list)\n\n`+
-            `💡 *Tip:* Add */here* before any command to get the result in this group instead of DM.\n\n`+
-            `💡 *To receive results privately, send* *Activate* *to this bot's DM first.*`
+          text:
+            `╔═══════════════════════╗\n` +
+            `║     🤖 *JAY11 BOT*     ║\n` +
+            `╚═══════════════════════╝\n` +
+            `\n` +
+            `📋 *SUMMARIZE*\n` +
+            `┣ /summarize — since last summary\n` +
+            `┣ /summarize 20 — last 20 messages\n` +
+            `┣ /summarize @person — their messages\n` +
+            `┗ /summarize @person 20 — their last 20\n` +
+            `\n` +
+            `🔍 *FIND*\n` +
+            `┣ /find @person 10 — last 10 messages\n` +
+            `┗ /find @person keyword — search messages\n` +
+            `\n` +
+            `📊 *STATS*\n` +
+            `┣ /stats — activity in last 24 hours\n` +
+            `┗ /stats @person — a specific person's activity\n` +
+            `\n` +
+            `🎙️ *VOICE NOTES*\n` +
+            `┣ /voicenote — reply to a VN → summary\n` +
+            `┗ /transcribe — reply to a VN → raw text\n` +
+            `\n` +
+            `🌐 *TRANSLATE*\n` +
+            `┣ /english @person 5 — translate their messages\n` +
+            `┗ /english — reply to a message → translate it\n` +
+            `\n` +
+            `🔥 *ROAST*\n` +
+            `┣ /roast @person — roast based on their msgs\n` +
+            `┗ /roast — reply to a message → roast it\n` +
+            `\n` +
+            `🤖 *ASK AI*\n` +
+            `┣ /ask question — answer sent to your DM\n` +
+            `┣ /ask1, /ask2... — continue in same group\n` +
+            `┗ /here ask question — answer in this group\n` +
+            `   ↳ reply to bot's answer to keep chatting\n` +
+            `\n` +
+            `⏰ *REMIND*\n` +
+            `┗ /remind 10min do homework\n` +
+            `   ↳ formats: 30sec · 10min · 2hr · combined\n` +
+            `\n` +
+            `📅 *SCHEDULE*\n` +
+            `┣ /schedule 9:30am msg @923001234567\n` +
+            `┣ /schedule 25-05-2026 9am msg @number\n` +
+            `┣ /schedule 9am msg @group (inside group)\n` +
+            `┣ /allscheduled — see pending messages\n` +
+            `┗ /cancel — cancel a scheduled message\n` +
+            `\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `💡 Add */here* before any command to get\n` +
+            `   results in group instead of DM\n` +
+            `   _Example: /here summarize 20_\n` +
+            `\n` +
+            `🔑 Send *Activate* to my DM to receive\n` +
+            `   results privately.`
         });
         return;
       }
