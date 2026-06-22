@@ -1603,7 +1603,7 @@ sock.ev.on('group-participants.update', async (update) => {
         await sock.sendMessage(chat,{
           text:
             `╔═══════════════════════╗\n` +
-            `║     🤖 *JAY11 BOT*     ║\n` +
+            `       🤖 *JAY11 BOT*      \n` +
             `╚═══════════════════════╝\n` +
             `\n` +
             `📋 *SUMMARIZE*\n` +
