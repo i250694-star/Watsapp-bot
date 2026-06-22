@@ -1602,9 +1602,9 @@ sock.ev.on('group-participants.update', async (update) => {
       if (cmd==='/help') {
         await sock.sendMessage(chat,{
           text:
-            `╔═══════════════════════╗\n` +
+            `╔══════════════════════╗\n` +
             `       🤖 *JAY11 BOT*      \n` +
-            `╚═══════════════════════╝\n` +
+            `╚══════════════════════╝\n` +
             `\n` +
             `📋 *SUMMARIZE*\n` +
             `┣ /summarize — since last summary\n` +
@@ -1625,7 +1625,7 @@ sock.ev.on('group-participants.update', async (update) => {
             `┗ /transcribe — reply to a VN → raw text\n` +
             `\n` +
             `🌐 *TRANSLATE*\n` +
-            `┣ /english @person 5 — translate their messages\n` +
+            `┣ /english @person 5 — translate their 5 messages\n` +
             `┗ /english — reply to a message → translate it\n` +
             `\n` +
             `🔥 *ROAST*\n` +
@@ -1634,14 +1634,15 @@ sock.ev.on('group-participants.update', async (update) => {
             `\n` +
             `🤖 *ASK AI*\n` +
             `┣ /ask question — answer sent to your DM\n` +
-            `┣ /ask1, /ask2... — continue in same group\n` +
+            ` ↳ /ask1, /ask2... — continue in DM\n` +
             `┗ /here ask question — answer in this group\n` +
             `   ↳ reply to bot's answer to keep chatting\n` +
             `\n` +
             `⏰ *REMIND*\n` +
             `┗ /remind 10min do homework\n` +
             `   ↳ formats: 30sec · 10min · 2hr · combined\n` +
-            `\n` +
+            `\n` + 
+            ` Can use this command both in group and bot's DM\n `+
             `📅 *SCHEDULE*\n` +
             `┣ /schedule 9:30am msg @923001234567\n` +
             `┣ /schedule 25-05-2026 9am msg @number\n` +
@@ -1649,6 +1650,7 @@ sock.ev.on('group-participants.update', async (update) => {
             `┣ /allscheduled — see pending messages\n` +
             `┗ /cancel — cancel a scheduled message\n` +
             `\n` +
+            ` Can use this command both in group and bot's DM\n `
             `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
             `💡 Add */here* before any command to get\n` +
             `   results in group instead of DM\n` +
