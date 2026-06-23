@@ -1018,11 +1018,12 @@ async function startBot() {
         const state = dmState[realJid];
 
         // ─── /ASK CHAIN CONTINUATION via DM reply (must quote bot's last message) ──
-        if (!trimmed.startsWith('/') && quotedStanzaId) {
+if (!trimmed.startsWith('/') && quotedStanzaId) {
           const chain = getAskChain(realJid);
           if (chain && chain.chat_id===chat && chain.last_bot_msg_id===quotedStanzaId) {
             const followUpQuestion = await resolveJidsInText(trimmed, sock);
             if (followUpQuestion.length>=2) {
+              insertMsg.run(chat,senderId,senderName,followUpQuestion,timestamp);
               const askMessages = buildAskMessages(chain.history, followUpQuestion);
               try {
                 const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
@@ -1033,6 +1034,7 @@ async function startBot() {
                   const sentMsg = await sock.sendMessage(realJid,{ text:`🤖 ${answer}` });
                   const newBotMsgId = sentMsg?.key?.id||null;
                   appendAskChain(realJid, chain.chain_step, followUpQuestion, answer, newBotMsgId);
+                  insertMsg.run(chat,'bot','Jay11',answer,Math.floor(Date.now()/1000));
                 }
               } catch(e) {
                 console.error('Ask-chain DM continuation error:',e);
@@ -1312,7 +1314,11 @@ if (trimmed.toLowerCase()==='activate') {
       let replyInGroup = false;
       let effectiveParts = parts;
 
-      if (cmd==='/here') {
+if (cmd==='/here') {
+        if (!isGroup) {
+          await sock.sendMessage(chat,{ text:'⚠️ /here only works inside groups — you\'re already chatting with me privately here.' });
+          return;
+        }
         if (parts.length<2) {
           await sock.sendMessage(chat,{ text:'⚠️ Please specify a command after /here.\nExample: /here summarize 20' });
           return;
@@ -1992,10 +1998,6 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
 
       // /summarize
       if (cmd==='/summarize') {
-        if (!isGroup) {
-          await sock.sendMessage(chat,{ text:'⚠️ /summarize only works in group chats.' });
-          return;
-        }
 
         // ─── Reply-to-message summarize: summarize ONLY that one message ──────────
         const quotedSummarizeMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
@@ -2069,7 +2071,7 @@ RULES:
         }
         let rows = [];
         let header = '';
-        if (mentionedJid) {
+        if (mentionedJid && isGroup) {
           if (count) {
             rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT ?')
               .all(chat,mentionedJid,count);
@@ -2118,10 +2120,52 @@ RULES:
         return;
       }
 
-      // /find
+//find
       if (cmd==='/find') {
         if (!isGroup) {
-          await sock.sendMessage(chat,{ text:'⚠️ /find only works in group chats.' });
+          // ─── DM mode: no @mention concept — search the conversation itself ───────
+          const dmArg = effectiveParts[1];
+          if (!dmArg) {
+            await sock.sendMessage(chat,{ text:'⚠️ Please specify a number or keyword.\nExamples:\n/find 10\n/find scaling discussion' });
+            return;
+          }
+          if (dmArg.match(/^-?\d+$/)) {
+            const parsed = parseCount(dmArg);
+            if (parsed==='negative') {
+              await sock.sendMessage(chat,{ text:'⚠️ Number must be positive.\nExample: /find 10' });
+              return;
+            }
+            if (parsed===null||parsed>100) {
+              await sock.sendMessage(chat,{ text:'⚠️ Number must be between 1 and 100.' });
+              return;
+            }
+            const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?').all(chat,parsed);
+            if (!rows||rows.length===0) {
+              await sock.sendMessage(chat,{ text:'ℹ️ No messages recorded in this conversation yet.' });
+              return;
+            }
+            rows.reverse();
+            const formatted = rows.map(r=>`[${new Date(r.timestamp*1000).toLocaleTimeString()}] ${r.sender_name}: ${r.text}`).join('\n');
+            await sock.sendMessage(chat,{ text:`📨 Last ${parsed} messages in this conversation:\n\n${formatted}` });
+          } else {
+            const keyword = effectiveParts.slice(1).join(' ').trim();
+            if (keyword.length<2) {
+              await sock.sendMessage(chat,{ text:'⚠️ Keyword too short. Use at least 2 characters.\nExample: /find scaling' });
+              return;
+            }
+            if (keyword.length>100) {
+              await sock.sendMessage(chat,{ text:'⚠️ Keyword too long. Keep it under 100 characters.' });
+              return;
+            }
+            const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND text LIKE ? ORDER BY id DESC LIMIT 10').all(chat,`%${keyword}%`);
+            if (!rows||rows.length===0) {
+              await sock.sendMessage(chat,{ text:`ℹ️ No messages found in this conversation containing "${keyword}".` });
+              return;
+            }
+            rows.reverse();
+            const formatted = rows.map(r=>`[${new Date(r.timestamp*1000).toLocaleTimeString()}] ${r.sender_name}: ${r.text}`).join('\n');
+            await sock.sendMessage(chat,{ text:`🔍 Messages in this conversation about "${keyword}":\n\n${formatted}` });
+          }
           return;
         }
         if (!mentionedJid) {
@@ -2245,6 +2289,7 @@ RULES:
         answer = ensureContactEmail(answer); // safety net: guarantee email appears if creator is mentioned
 
         if (replyInGroup) {
+if (replyInGroup) {
           // ─── /here ask: starts a fresh THREAD for this person in this group ──────
           const sentMsg = await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
           const botMsgId = sentMsg?.key?.id||null;
@@ -2255,6 +2300,13 @@ RULES:
           if (sentMsg) {
             const botMsgId = sentMsg?.key?.id||null;
             startAskChain(senderRealJid||lid, chat, question, answer, botMsgId);
+            // Only log into the conversation history when /ask was actually typed
+            // inside this bot's own DM — not when typed in a group and merely
+            // delivered privately, since that question wasn't part of this DM thread.
+            if (isDM) {
+              insertMsg.run(chat,senderId,senderName,question,timestamp);
+              insertMsg.run(chat,'bot','Jay11',answer,Math.floor(Date.now()/1000));
+            }
           }
         }
         return;
