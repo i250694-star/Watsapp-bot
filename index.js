@@ -1042,15 +1042,22 @@ async function startBot() {
           }
         }
 
-        if (trimmed.toLowerCase()==='activate') {
-          const botJid = sock.user?.id ? sock.user.id.split(':')[0]+'@s.whatsapp.net' : null;
-          if (botJid&&realJid.split('@')[0]===botJid.split('@')[0]) return;
-          db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
-          db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
-            .run(chat,realJid,Date.now());
-          await sock.sendMessage(realJid,{ text:'✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
-          return;
-        }
+if (trimmed.toLowerCase()==='activate') {
+  const botJid = sock.user?.id ? sock.user.id.split(':')[0]+'@s.whatsapp.net' : null;
+  if (botJid&&realJid.split('@')[0]===botJid.split('@')[0]) return;
+
+  const existingReal = getActivatedJid(chat);
+  if (existingReal && existingReal===realJid) {
+    await sock.sendMessage(realJid,{ text:'ℹ️ You are already Activated.' });
+    return;
+  }
+
+  db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
+  db.prepare('INSERT OR REPLACE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
+    .run(chat,realJid,Date.now());
+  await sock.sendMessage(realJid,{ text:'✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
+  return;
+}
 
         if (trimmed.toLowerCase()==='mute access') {
           if (hasMuteAccess(realJid)) {
