@@ -225,8 +225,6 @@ const groupCancelState = {}; // keyed by `${chatId}|${lid}` — tracks /cancel n
 let sockRef = null;
 const scheduledTimers = {}; // id -> timeout handle
 
-const ownerKeywords = ['who created you','who made you','who is your owner','who owns you','who built you','your creator','your owner','who are you made by','made by who','created by who'];
-
 function getText(msg) {
   if (!msg.message) return '';
   let m = msg.message;
@@ -281,6 +279,21 @@ function resolveNumberToName(number) {
   } catch(e) {
     return number;
   }
+}
+
+// Safety net: the system prompt instructs the model to always include the contact
+// email whenever it mentions the creator's name, but LLM instruction-following isn't
+// 100% guaranteed. This guarantees it at the code level — if the answer mentions
+// "Irtaza Ahmad" (i.e. it answered an ownership/creator question) but doesn't already
+// contain the email, append it.
+function ensureContactEmail(answer) {
+  if (!answer) return answer;
+  const mentionsCreator = /irtaza\s*ahmad/i.test(answer);
+  const alreadyHasEmail = /irtazaad@gmail\.com/i.test(answer);
+  if (mentionsCreator && !alreadyHasEmail) {
+    return `${answer}\n\nYou can contact him at irtazaad@gmail.com.`;
+  }
+  return answer;
 }
 
 function parseCount(str) {
@@ -407,7 +420,7 @@ function appendAskChain(realJid, step, question, answer, botMsgId) {
 
 function buildAskMessages(history, newQuestion) {
   const messages = [
-    { role:'system', content:'You are a helpful assistant in a WhatsApp chat. Answer clearly and concisely in plain text. No markdown formatting. Use the prior conversation for context.' }
+    { role:'system', content:'You are Jay11, a helpful bot in a WhatsApp chat. You were designed and created by Irtaza Ahmad. If asked who you are or what you are, answer that you are Jay11. If asked who made you, who created you, who designed you, who owns you, or any similar question about your origin/creator, always answer that you were created/designed by Irtaza Ahmad, and ALWAYS include his contact email irtazaad@gmail.com in that same answer (never mention Meta, OpenAI, or any AI company as your creator, even though you are built on an open-source model). Refer to yourself as a bot, never as an assistant. Answer the rest of any question normally and clearly. Use the prior conversation for context. Answer in plain text, no markdown formatting.' }
   ];
   for (const turn of history) {
     messages.push({ role:'user', content: turn.q });
@@ -843,37 +856,29 @@ async function startBot() {
 
   sock.ev.on('creds.update',saveCreds);
 
-sock.ev.on('group-participants.update', async (update) => {
+  sock.ev.on('group-participants.update', async (update) => {
     try {
       const { id, participants, action } = update;
       const botJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
       if (action === 'add' && participants.includes(botJid)) {
         await refreshGroupName(sock,id);
         await sock.sendMessage(id, {
-          text: `👋 *Hey everyone!* I'm *Jay11* — your smart group bot! 🤖\n\n` +
-            `I can summarize chats, transcribe voice notes, roast people, translate messages, find old messages, set reminders, and a lot more.\n\n` +
-            `Type */help* to see everything I can do.\n\n` +
-            `💡 Send *Activate* to my DM to receive results privately.`
+          text: `👋 *Hey everyone!* Thanks for adding me!\n\n` +
+            `I'm a smart group assistant. You can call me as CatBot 🐱. Here's what I can do:\n\n` +
+            `📋 */summarize* — summarize recent messages\n` +
+            `📊 */stats* — see who's been most active\n` +
+            `🔍 */find @person keyword* — search someone's messages\n` +
+            `🎙️ */voicenote* — reply to a voice note for a summary\n` +
+            `🌐 */english @person 5* — translate messages to English\n` +
+            `🔥 */roast @person* — roast someone in group😈\n` +
+            `⏰ */schedule* — schedule a message for later\n` +
+            `🤖 */ask question* — ask me anything\n\n` +
+            `Type */help* to see all commands with full details.\n` +
+            `💡 Send *Activate* to my DM first to receive results privately.`
         });
       }
     } catch (e) {
       console.error('Group join intro error:', e);
-    }
-  });
-
-  sock.ev.on('groups.upsert', async (groups) => {
-    try {
-      for (const group of groups) {
-        updateKnownGroup(group.id, group.subject);
-        await sock.sendMessage(group.id, {
-          text: `👋 *Hey everyone!* I'm *Jay11* — your smart group bot! 🤖\n\n` +
-            `I can summarize chats, transcribe voice notes, roast people, translate messages, find old messages, set reminders, and a lot more.\n\n` +
-            `Type */help* to see everything I can do.\n\n` +
-            `💡 Send *Activate* to my DM to receive results privately.`
-        });
-      }
-    } catch (e) {
-      console.error('Group create intro error:', e);
     }
   });
 
@@ -985,6 +990,7 @@ sock.ev.on('group-participants.update', async (update) => {
                 let answer = res.choices[0].message.content;
                 if (answer && answer.trim()) {
                   answer = await resolveJidsInText(answer, sock);
+                  answer = ensureContactEmail(answer);
                   const sentMsg = await sock.sendMessage(realJid,{ text:`🤖 ${answer}` });
                   const newBotMsgId = sentMsg?.key?.id||null;
                   appendAskChain(realJid, chain.chain_step, followUpQuestion, answer, newBotMsgId);
@@ -1181,6 +1187,7 @@ sock.ev.on('group-participants.update', async (update) => {
                 let answer = res.choices[0].message.content;
                 if (answer && answer.trim()) {
                   answer = await resolveJidsInText(answer, sock);
+                  answer = ensureContactEmail(answer);
                   const sentMsg = await sock.sendMessage(chat,{ text:`🤖 ${answer}`, mentions:[lid] });
                   const newBotMsgId = sentMsg?.key?.id||null;
                   if (newBotMsgId) appendAskThread(chat, lid, followUpQuestion, answer, newBotMsgId);
@@ -1598,67 +1605,34 @@ sock.ev.on('group-participants.update', async (update) => {
         return;
       }
 
-// /help
+      // /help
       if (cmd==='/help') {
         await sock.sendMessage(chat,{
-          text:
-            `╔════════════════════╗\n` +
-            `     🤖 *JAY11 BOT*      \n` +
-            `╚════════════════════╝\n` +
-            `\n` +
-         `🔑 *First time* using the bot? Send *Activate* to my DM \n` +
-            ` to get started and unlock private results!.\n` +
-            `\n` +
-            `📋 *SUMMARIZE*\n` +
-            `┣ /summarize — since last summary\n` +
-            `┣ /summarize 20 — last 20 messages\n` +
-            `┣ /summarize @person — their messages\n` +
-            `┗ /summarize @person 20 — their last 20\n` +
-            `\n` +
-            `🔍 *FIND*\n` +
-            `┣ /find @person 10 — last 10 messages\n` +
-            `┗ /find @person keyword — search messages\n` +
-            `\n` +
-            `📊 *STATS*\n` +
-            `┣ /stats — activity in last 24 hours\n` +
-            `┗ /stats @person — a specific person's activity\n` +
-            `\n` +
-            `🎙️ *VOICE NOTES*\n` +
-            `┣ /voicenote — reply to a VN → summary\n` +
-            `┗ /transcribe — reply to a VN → raw text\n` +
-            `\n` +
-            `🌐 *TRANSLATE*\n` +
-            `┣ /english @person 5 — translate their 5 messages\n` +
-            `┗ /english — reply to a message → translate it\n` +
-            `\n` +
-            `🔥 *ROAST*\n` +
-            `┣ /roast @person — roast based on their msgs\n` +
-            `┗ /roast — reply to a message → roast it\n` +
-            `\n` +
-            `🤖 *ASK AI*\n` +
-            `┣ /ask question — answer sent to your DM\n` +
-            ` ↳ /ask1, /ask2... — continue in DM\n` +
-            `┗ /here ask question — answer in this group\n` +
-            `   ↳ reply to bot's answer to keep chatting\n` +
-            `\n` +
-            `⏰ *REMIND*\n` +
-            `┗ /remind 10min do homework\n` +
-            `   ↳ formats: 30sec · 10min · 2hr · combined\n` +
-            `\n` + 
-            ` Can use this command both in group and bot's DM\n `+
-            `📅 *SCHEDULE*\n` +
-            `┣ /schedule 9:30am msg @923001234567\n` +
-            `┣ /schedule 25-05-2026 9am msg @number\n` +
-            `┣ /schedule 9am msg @group (inside group)\n` +
-            `┣ /allscheduled — see pending messages\n` +
-            `┗ /cancel — cancel a scheduled message\n` +
-            `\n` +
-            ` Can use this command both in group and bot's DM\n `+
-            `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-            `💡 Add */here* before any command to get\n` +
-            `   results in group instead of DM\n` +
-            `   _Example: /here summarize 20_\n`
-
+          text:`🤖 *Available Commands:*\n\n`+
+            `*/summarize* — summarize messages since your last summary\n`+
+            `*/summarize 20* — summarize last 20 messages\n`+
+            `*/summarize @person* — summarize that person's messages\n`+
+            `*/summarize @person 20* — summarize that person's last 20 messages\n\n`+
+            `*/find @person 10* — show last 10 messages from that person\n`+
+            `*/find @person keyword* — find messages containing a keyword\n\n`+
+            `*/stats* — message activity in last 24 hours\n`+
+            `*/stats @person* — activity of a specific person\n\n`+
+            `*/voicenote* — reply to a voice note to get a summary\n`+
+            `*/transcribe* — reply to a voice note for raw transcript\n\n`+
+            `*/english @person 5* — translate messages to English\n`+
+            `*/english* — reply to a message to translate it\n\n`+
+            `*/roast @person* — roast someone based on their messages\n`+
+            `*/roast* — reply to a message to roast based on it\n\n`+
+            `*/ask question* — ask AI anything (reply to continue in DM, or use /ask1, /ask2... in the same group — answers always go to DM)\n`+
+            `*/here ask question* — ask AI in this group (reply to bot's answer to continue the chat)\n\n`+
+            `*/remind 10min do homework* — get a reminder\n\n`+
+            `*/schedule 9:30am message @923001234567* — schedule a message\n`+
+            `*/schedule 25-05-2026 9:30am message @923001234567* — schedule for a date\n`+
+            `*/schedule 9am message @group* — schedule to this group (inside group)\n`+
+            `*/allscheduled* — see your pending scheduled messages\n`+
+            `*/cancel* — cancel a scheduled message (reply to confirmation or pick from list)\n\n`+
+            `💡 *Tip:* Add */here* before any command to get the result in this group instead of DM.\n\n`+
+            `💡 *To receive results privately, send* *Activate* *to this bot's DM first.*`
         });
         return;
       }
@@ -1713,8 +1687,8 @@ sock.ev.on('group-participants.update', async (update) => {
             return;
           }
           const prefix = result.isMumbled
-            ? `📝 *Transcript* _(audio was unclear in parts)_:\n\n`
-            : `📝 *Transcript:*\n\n`;
+            ? `🏙️ *Transcript* _(audio was unclear in parts)_:\n\n`
+            : `🏙️ *Transcript:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${result.transcript}` });
         } catch(e) {
           console.error('Transcribe error:', e);
@@ -1762,8 +1736,8 @@ RULES:
             return;
           }
           const prefix = result.isMumbled
-            ? `🎤*Voice note summary* _(audio unclear in parts)_:\n\n`
-            : `🎤 *Voice note summary:*\n\n`;
+            ? `🏙️ *Voice note summary* _(audio unclear in parts)_:\n\n`
+            : `🏙️ *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
@@ -2163,15 +2137,9 @@ RULES:
           await sock.sendMessage(chat,{ text:'⚠️ Question is too long. Keep it under 1000 characters.' });
           return;
         }
-        const qLower = question.toLowerCase();
-        if (ownerKeywords.some(k=>qLower.includes(k))) {
-          await deliver(sock,lid,senderName,chat,`🤖 I am created by Irtaza Ahmad. For contacting him, email him at irtazaad@gmail.com.`,replyInGroup);
-          return;
-        }
-
         const res = await groq.chat.completions.create({
           messages:[
-            { role:'system', content:'You are a helpful assistant in a WhatsApp chat. Answer clearly and concisely in plain text. No markdown formatting.' },
+            { role:'system', content:'You are Jay11, a helpful bot in a WhatsApp chat. You were designed and created by Irtaza Ahmad. If asked who you are or what you are, answer that you are Jay11. If asked who made you, who created you, who designed you, who owns you, or any similar question about your origin/creator, always answer that you were created/designed by Irtaza Ahmad, and ALWAYS include his contact email irtazaad@gmail.com in that same answer (never mention Meta, OpenAI, or any AI company as your creator, even though you are built on an open-source model). Refer to yourself as a bot, never as an assistant. Answer the rest of any question normally and clearly. Answer in plain text, no markdown formatting.' },
             { role:'user', content:question }
           ],
           model:'llama-3.3-70b-versatile',
@@ -2182,6 +2150,7 @@ RULES:
           return;
         }
         answer = await resolveJidsInText(answer, sock); // safety net: catch any raw numbers the model may have echoed
+        answer = ensureContactEmail(answer); // safety net: guarantee email appears if creator is mentioned
 
         if (replyInGroup) {
           // ─── /here ask: starts a fresh THREAD for this person in this group ──────
@@ -2247,6 +2216,7 @@ RULES:
           return;
         }
         answer = await resolveJidsInText(answer, sock);
+        answer = ensureContactEmail(answer);
 
         const sentMsg = await sendDMWithId(sock,lid,senderName,chat,`🤖 ${answer}`);
         if (sentMsg) {
