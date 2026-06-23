@@ -1606,8 +1606,9 @@ sock.ev.on('group-participants.update', async (update) => {
             `     🤖 *JAY11 BOT*      \n` +
             `╚════════════════════╝\n` +
             `\n` +
-            `🔑 *First time* using the bot? Send *Activate* to my DM \n` +
-            ` to get started and unlock private results!.`
+         `🔑 *First time* using the bot? Send *Activate* to my DM \n` +
+            ` to get started and unlock private results!.\n` +
+            `\n` +
             `📋 *SUMMARIZE*\n` +
             `┣ /summarize — since last summary\n` +
             `┣ /summarize 20 — last 20 messages\n` +
@@ -1656,8 +1657,7 @@ sock.ev.on('group-participants.update', async (update) => {
             `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
             `💡 Add */here* before any command to get\n` +
             `   results in group instead of DM\n` +
-            `   _Example: /here summarize 20_\n` +
-            `\n` +
+            `   _Example: /here summarize 20_\n`
 
         });
         return;
