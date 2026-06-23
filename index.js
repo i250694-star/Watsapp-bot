@@ -2288,7 +2288,6 @@ RULES:
         answer = await resolveJidsInText(answer, sock); // safety net: catch any raw numbers the model may have echoed
         answer = ensureContactEmail(answer); // safety net: guarantee email appears if creator is mentioned
 
-        if (replyInGroup) {
 if (replyInGroup) {
           // ─── /here ask: starts a fresh THREAD for this person in this group ──────
           const sentMsg = await sock.sendMessage(chat,{ text:`@${senderName}\n\n🤖 ${answer}`, mentions:[lid] });
