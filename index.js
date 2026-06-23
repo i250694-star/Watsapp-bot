@@ -602,21 +602,26 @@ async function getSharedGroups(sock, personRealJid) {
   const allGroups = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
   const shared = [];
 
+  console.log(`[DEBUG getSharedGroups] personRealJid="${personRealJid}" personNumber="${personNumber}" | checking ${allGroups.length} known groups`);
+
   for (const g of allGroups) {
     try {
       const meta = await sock.groupMetadata(g.chat_id);
       const participants = meta?.participants||[];
+      console.log(`[DEBUG] Group "${g.group_name}" participants:`, participants.map(p=>p.id));
       const isMember = participants.some(p => {
         const pid = p.id||'';
         // match by number regardless of @s.whatsapp.net or @lid suffix
         return pid.split('@')[0]===personNumber || pid.startsWith(personNumber);
       });
+      console.log(`[DEBUG] isMember for "${g.group_name}"?`, isMember);
       if (isMember) shared.push(g);
     } catch(e) {
-      // if metadata fetch fails for a group (bot removed etc), skip it
+      console.log(`[DEBUG] metadata fetch FAILED for "${g.group_name}":`, e.message);
       continue;
     }
   }
+  console.log(`[DEBUG getSharedGroups] Final shared groups found:`, shared.map(g=>g.group_name));
   return shared;
 }
 // parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
