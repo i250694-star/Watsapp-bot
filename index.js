@@ -598,37 +598,55 @@ async function backfillAllGroupNames(sock) {
 // returns array of {chat_id, group_name} for groups where both bot AND the given real number are members
 async function getSharedGroups(sock, personRealJid) {
   const personNumber = personRealJid.split('@')[0];
-  await backfillAllGroupNames(sock);
-  const allGroups = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
-  const shared = [];
 
-  for (const g of allGroups) {
-    try {
-      const meta = await sock.groupMetadata(g.chat_id);
-      const participants = meta?.participants||[];
-      const isMember = participants.some(p => {
-        const pid = p.id||'';
-        const pidNumber = pid.split('@')[0];
-        // Direct match: participant entry is already a real phone-number JID
-        // (e.g. @s.whatsapp.net) and matches directly.
-        if (pidNumber===personNumber) return true;
-        // @lid entries are WhatsApp's internal opaque identifiers — NOT phone
-        // numbers — so they can never match personNumber by string comparison.
-        // Resolve via the lid<->real_jid mapping this bot already maintains
-        // (populated whenever that person replies to a message in a group,
-        // which reveals their real JID) and compare the RESOLVED real number.
-        if (pid.endsWith('@lid')) {
-          const resolvedReal = getActivatedJid(pid);
-          if (resolvedReal && resolvedReal.split('@')[0]===personNumber) return true;
-        }
-        return false;
-      });
-      if (isMember) shared.push(g);
-    } catch(e) {
-      // if metadata fetch fails for a group (bot removed etc), skip it
-      continue;
+  // Use groupFetchAllParticipating as the SOURCE OF TRUTH for which groups the
+  // bot is currently actually in. known_groups is a historical cache used only
+  // for display names — it can contain stale entries for groups the bot was
+  // later removed from, which would otherwise keep showing up here forever.
+  let currentGroups;
+  try {
+    currentGroups = await sock.groupFetchAllParticipating();
+  } catch(e) {
+    console.error('[getSharedGroups] Failed to fetch current groups:',e.message);
+    return [];
+  }
+
+  const shared = [];
+  const seenChatIds = new Set();
+
+  for (const chatId of Object.keys(currentGroups)) {
+    if (seenChatIds.has(chatId)) continue; // de-dupe safety net, shouldn't trigger since chat_id is unique per group
+    seenChatIds.add(chatId);
+
+    const groupInfo = currentGroups[chatId];
+    const groupName = groupInfo?.subject || 'Unknown group';
+    const participants = groupInfo?.participants || [];
+
+    const isMember = participants.some(p => {
+      const pid = p.id||'';
+      const pidNumber = pid.split('@')[0];
+      // Direct match: participant entry is already a real phone-number JID
+      // (e.g. @s.whatsapp.net) and matches directly.
+      if (pidNumber===personNumber) return true;
+      // @lid entries are WhatsApp's internal opaque identifiers — NOT phone
+      // numbers — so they can never match personNumber by string comparison.
+      // Resolve via the lid<->real_jid mapping this bot already maintains
+      // (populated whenever that person replies to a message in a group,
+      // which reveals their real JID) and compare the RESOLVED real number.
+      if (pid.endsWith('@lid')) {
+        const resolvedReal = getActivatedJid(pid);
+        if (resolvedReal && resolvedReal.split('@')[0]===personNumber) return true;
+      }
+      return false;
+    });
+
+    if (isMember) {
+      shared.push({ chat_id: chatId, group_name: groupName });
+      updateKnownGroup(chatId, groupName); // keep the display-name cache fresh
     }
   }
+
+  shared.sort((a,b) => a.group_name.localeCompare(b.group_name));
   return shared;
 }
 // parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
@@ -1047,6 +1065,52 @@ async function startBot() {
         if (trimmed.toLowerCase()==='complain') {
           dmState[realJid] = { flow:'complain', step:'awaiting_complain' };
           await sock.sendMessage(realJid,{ text:'Please elaborate your complaint here in one message. Admin will look into this soon.' });
+          return;
+        }
+
+        // ─── Mid-flow states take priority over generic /cancel handling ──────────
+        if (state&&state.flow==='schedule_pick_group') {
+          if (trimmed.toLowerCase()==='/cancel') {
+            delete dmState[realJid];
+            await sock.sendMessage(realJid,{ text:'❌ Scheduling cancelled.' });
+            return;
+          }
+          const num = parseInt(trimmed);
+          if (isNaN(num)||num<1||num>state.matches.length) {
+            await sock.sendMessage(realJid,{ text:`⚠️ Please reply with a valid number between 1 and ${state.matches.length}, or type /cancel to abort.` });
+            return;
+          }
+          const picked = state.matches[num-1];
+          delete dmState[realJid];
+          await finalizeSchedule(sock,{
+            schedulerRealJid:realJid,
+            schedulerName:state.schedulerName,
+            schedulerNumber:realJid.split('@')[0],
+            targetType:'group',
+            targetJid:picked.chat_id,
+            targetLabel:picked.group_name,
+            messageText:state.messageText,
+            sendAt:state.sendAt,
+            confirmChatJid:realJid
+          });
+          return;
+        }
+        if (state&&state.flow==='cancel_pick') {
+          if (trimmed.toLowerCase()==='/cancel') {
+            delete dmState[realJid];
+            await sock.sendMessage(realJid,{ text:'❌ Cancellation aborted.' });
+            return;
+          }
+          const num = parseInt(trimmed);
+          if (isNaN(num)||num<1||num>state.rows.length) {
+            await sock.sendMessage(realJid,{ text:`⚠️ Please reply with a valid number between 1 and ${state.rows.length}, or type /cancel to abort.` });
+            return;
+          }
+          const row = state.rows[num-1];
+          db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE id=?").run(row.id);
+          if (scheduledTimers[row.id]) { clearTimeout(scheduledTimers[row.id]); delete scheduledTimers[row.id]; }
+          delete dmState[realJid];
+          await sock.sendMessage(realJid,{ text:`✅ Scheduled message #${num} to ${row.target_label} has been cancelled.` });
           return;
         }
 
