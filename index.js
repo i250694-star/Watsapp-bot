@@ -602,26 +602,33 @@ async function getSharedGroups(sock, personRealJid) {
   const allGroups = db.prepare('SELECT chat_id,group_name FROM known_groups ORDER BY group_name ASC').all();
   const shared = [];
 
-  console.log(`[DEBUG getSharedGroups] personRealJid="${personRealJid}" personNumber="${personNumber}" | checking ${allGroups.length} known groups`);
-
   for (const g of allGroups) {
     try {
       const meta = await sock.groupMetadata(g.chat_id);
       const participants = meta?.participants||[];
-      console.log(`[DEBUG] Group "${g.group_name}" participants:`, participants.map(p=>p.id));
       const isMember = participants.some(p => {
         const pid = p.id||'';
-        // match by number regardless of @s.whatsapp.net or @lid suffix
-        return pid.split('@')[0]===personNumber || pid.startsWith(personNumber);
+        const pidNumber = pid.split('@')[0];
+        // Direct match: participant entry is already a real phone-number JID
+        // (e.g. @s.whatsapp.net) and matches directly.
+        if (pidNumber===personNumber) return true;
+        // @lid entries are WhatsApp's internal opaque identifiers — NOT phone
+        // numbers — so they can never match personNumber by string comparison.
+        // Resolve via the lid<->real_jid mapping this bot already maintains
+        // (populated whenever that person replies to a message in a group,
+        // which reveals their real JID) and compare the RESOLVED real number.
+        if (pid.endsWith('@lid')) {
+          const resolvedReal = getActivatedJid(pid);
+          if (resolvedReal && resolvedReal.split('@')[0]===personNumber) return true;
+        }
+        return false;
       });
-      console.log(`[DEBUG] isMember for "${g.group_name}"?`, isMember);
       if (isMember) shared.push(g);
     } catch(e) {
-      console.log(`[DEBUG] metadata fetch FAILED for "${g.group_name}":`, e.message);
+      // if metadata fetch fails for a group (bot removed etc), skip it
       continue;
     }
   }
-  console.log(`[DEBUG getSharedGroups] Final shared groups found:`, shared.map(g=>g.group_name));
   return shared;
 }
 // parse a date token like "25", "25th", "25May", "25/05", "25-05", "25/5/26", "25May2026" etc
