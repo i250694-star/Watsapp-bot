@@ -906,8 +906,10 @@ async function sendGroupIntro(sock,chatId) {
 
   sock.ev.on('group-participants.update',async(update)=>{
     try {
+      console.log('[DEBUG group-participants.update]', JSON.stringify(update));
       const { id,participants,action } = update;
       const botJid = sock.user?.id?.split(':')[0]+'@s.whatsapp.net';
+      console.log('[DEBUG botJid]', botJid, '| sock.user.id:', sock.user?.id);
 
       if (action==='remove'&&participants.includes(botJid)) {
         db.prepare('DELETE FROM known_groups WHERE chat_id=?').run(id);
@@ -926,8 +928,9 @@ async function sendGroupIntro(sock,chatId) {
     }
   });
 
-  sock.ev.on('groups.upsert',async(groups)=>{
+sock.ev.on('groups.upsert',async(groups)=>{
     try {
+      console.log('[DEBUG groups.upsert]', JSON.stringify(groups));
       for (const group of groups) {
         const alreadyKnown = !!db.prepare('SELECT chat_id FROM known_groups WHERE chat_id=?').get(group.id);
         updateKnownGroup(group.id,group.subject);
