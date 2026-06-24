@@ -916,11 +916,9 @@ async function sendGroupIntro(sock,chatId) {
         return;
       }
 
-      if (action==='add'&&participants.includes(botJid)) {
-        const alreadyKnown = !!db.prepare('SELECT chat_id FROM known_groups WHERE chat_id=?').get(id);
-        if (!alreadyKnown) updateKnownGroup(id,'Unknown group');
+  if (action==='add'&&participants.includes(botJid)) {
+        updateKnownGroup(id,'Unknown group');
         await refreshGroupName(sock,id);
-        if (alreadyKnown) return;
         await sendGroupIntro(sock,id);
       }
     } catch(e) {
@@ -931,26 +929,9 @@ async function sendGroupIntro(sock,chatId) {
 sock.ev.on('groups.upsert',async(groups)=>{
     try {
       console.log('[DEBUG groups.upsert]', JSON.stringify(groups));
-for (const group of groups) {
-        const alreadyKnown = !!db.prepare('SELECT chat_id FROM known_groups WHERE chat_id=?').get(group.id);
+      for (const group of groups) {
         updateKnownGroup(group.id,group.subject);
-        // always send intro — covers bot joining via link (not just group creation)
-        // alreadyKnown check removed since link-joins also trigger groups.upsert
-        // for groups the bot wasn't previously tracking
-        if (!alreadyKnown) {
-          await sendGroupIntro(sock,group.id);
-        } else {
-          // group was already known — but check if this is actually a fresh join
-          // by seeing if the bot was recently added (within last 30 seconds)
-          // This covers edge cases where the bot was removed and re-added via link
-          const groupInfo = await sock.groupMetadata(group.id).catch(()=>null);
-          const botJid = sock.user?.id?.split(':')[0]+'@s.whatsapp.net';
-          const botParticipant = groupInfo?.participants?.find(p=>p.id===botJid);
-          // if bot's join timestamp is very recent, it's a fresh join
-          if (botParticipant && (Date.now()/1000 - (botParticipant.joinedAt||0)) < 30) {
-            await sendGroupIntro(sock,group.id);
-          }
-        }
+        await sendGroupIntro(sock,group.id);
       }
     } catch(e) {
       console.error('Group create intro error:',e);
