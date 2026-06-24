@@ -1077,6 +1077,17 @@ if (trimmed.toLowerCase()==='activate') {
   await sock.sendMessage(realJid,{ text:'✅ Successfully activated!\n\nYou will now receive DM results when you use commands in groups. Enjoy! 🎉' });
   return;
 }
+        if (trimmed.toLowerCase()==='deactivate') {
+          const existing = getActivatedJid(chat);
+          if (!existing) {
+            await sock.sendMessage(realJid,{ text:'ℹ️ You are not activated.' });
+            return;
+          }
+          db.prepare('DELETE FROM activated_users WHERE real_jid=?').run(realJid);
+          db.prepare('DELETE FROM activated_users WHERE lid=?').run(chat);
+          await sock.sendMessage(realJid,{ text:'✅ Deactivated successfully.\n\nYou will no longer receive DM results. Send *Activate* anytime to re-enable.' });
+          return;
+        }
 
         if (trimmed.toLowerCase()==='mute access') {
           if (hasMuteAccess(realJid)) {
