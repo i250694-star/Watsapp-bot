@@ -1882,8 +1882,8 @@ RULES:
             return;
           }
           const prefix = result.isMumbled
-            ? `🏙️ *Voice note summary* _(audio unclear in parts)_:\n\n`
-            : `🏙️ *Voice note summary:*\n\n`;
+            ? `🎤 *Voice note summary* _(audio unclear in parts)_:\n\n`
+            : `🎤 *Voice note summary:*\n\n`;
           await sock.sendMessage(chat, { text: `${prefix}${summary}` });
         } catch(e) {
           console.error('Voicenote error:', e);
@@ -2472,7 +2472,48 @@ if (replyInGroup) {
         }
         return;
       }
-
+// /broadcast — bot owner only, sends to all activated users
+      if (cmd==='/broadcast') {
+        const isOwner = isDM && msg.key.fromMe;
+        if (!isOwner) {
+          await sock.sendMessage(chat,{ text:'⚠️ This command is bot owner only.' });
+          return;
+        }
+        const args = effectiveParts.slice(1);
+        if (args.length<2) {
+          await sock.sendMessage(chat,{ text:'⚠️ Usage: /broadcast 20sec message text\nTime formats: 30sec, 10min, 2hr' });
+          return;
+        }
+        const timeTokens = [];
+        const textTokens = [];
+        let reachedText = false;
+        for (const arg of args) {
+          if (!reachedText&&arg.match(/^\d+(sec|min|hr)$/)) {
+            timeTokens.push(arg);
+          } else {
+            reachedText = true;
+            textTokens.push(arg);
+          }
+        }
+        if (timeTokens.length===0) {
+          await sock.sendMessage(chat,{ text:'⚠️ Please specify a time first.\nExample: /broadcast 20sec Hello everyone!' });
+          return;
+        }
+        const msgText = textTokens.join(' ').trim();
+        if (!msgText) {
+          await sock.sendMessage(chat,{ text:'⚠️ Please include a message.\nExample: /broadcast 20sec Hello everyone!' });
+          return;
+        }
+        const parsedTime = parseTimeArgs(timeTokens);
+        if (parsedTime.error) {
+          await sock.sendMessage(chat,{ text:parsedTime.error });
+          return;
+        }
+        const activatedCount = db.prepare('SELECT COUNT(*) as cnt FROM activated_users').get().cnt;
+        await sock.sendMessage(chat,{ text:`✅ Broadcast scheduled in ${parsedTime.label} to ${activatedCount} activated users.\nMessage: "${msgText}"` });
+        await broadcastToActivated(sock, msgText, parsedTime.ms);
+        return;
+      }
       // unknown command
       await sock.sendMessage(chat,{ text:`⚠️ Unknown command "${cmd}".\n\nType /help to see all available commands.` });
 
@@ -2481,7 +2522,24 @@ if (replyInGroup) {
     }
   });
 }
-
+async function broadcastToActivated(sock, messageText, delayMs) {
+  const rows = db.prepare('SELECT real_jid FROM activated_users').all();
+  if (rows.length===0) {
+    console.log('[Broadcast] No activated users found');
+    return;
+  }
+  setTimeout(async()=>{
+    for (const row of rows) {
+      try {
+        await sock.sendMessage(row.real_jid,{ text:messageText });
+        console.log(`[Broadcast] Sent to ${row.real_jid}`);
+      } catch(e) {
+        console.error(`[Broadcast] Failed to send to ${row.real_jid}:`,e.message);
+      }
+    }
+    console.log(`[Broadcast] Done — sent to ${rows.length} activated users`);
+  }, delayMs);
+}
 async function finalizeSchedule(sock,opts) {
   const { schedulerRealJid,schedulerName,schedulerNumber,targetType,targetJid,targetLabel,messageText,sendAt,confirmChatJid } = opts;
 
