@@ -2162,7 +2162,7 @@ Not because it's offensive.
 
 Output
 Return ONE roast.
-Length: 4-8 lines.
+Length: 4-5 lines.
 Every line should build toward the next.
 The final line should be unforgettable.
 No titles.
