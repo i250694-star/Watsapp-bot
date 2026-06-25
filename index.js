@@ -2007,7 +2007,7 @@ RULES:
 
         // ─── REPLY TO A PREVIOUS BOT ROAST MESSAGE — counter roast the replier ──
         if (!trimmedText.startsWith('/') && quotedRoastMsgId && roastMsgIds.has(quotedRoastMsgId)) {
-          const theirRows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 15').all(chat,lid);
+          const theirRows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20').all(chat,lid);
           theirRows.reverse();
           const theirMaterial = theirRows.length>0 ? theirRows.map(r=>r.text).join('\n') : null;
           const counterRes = await groq.chat.completions.create({
@@ -2051,7 +2051,7 @@ const botNumber = sock.user?.id?.split(':')[0];
         const triedToRoastBot = isBotJid(mentionedJid)||(!mentionedJid&&isBotJid(quotedRoastParticipant));
 
         if (triedToRoastBot) {
-          const theirRows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 15').all(chat,lid);
+          const theirRows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20').all(chat,lid);
           theirRows.reverse();
           const theirMaterial = theirRows.length>0 ? theirRows.map(r=>r.text).join('\n') : null;
           const counterRes = await groq.chat.completions.create({
@@ -2087,7 +2087,7 @@ const botNumber = sock.user?.id?.split(':')[0];
         let roastMentions = [];
 
         if (mentionedJid) {
-          const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 15').all(chat,mentionedJid);
+          const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20').all(chat,mentionedJid);
           if (!rows||rows.length===0) {
             await sock.sendMessage(chat,{ text:"ℹ️ This person hasn't said enough for me to roast them yet 😂" });
             return;
@@ -2106,32 +2106,94 @@ const botNumber = sock.user?.id?.split(':')[0];
           return;
         }
 
-        await sock.sendMessage(chat,{ text:'🔥 Cooking up a roast...' });
+await sock.sendMessage(chat,{ text:'🔥 Cooking up a roast...' });
 
         const roastRes = await groq.chat.completions.create({
           messages:[
             {
               role:'system',
-              content:`You are the most feared roaster in a Pakistani WhatsApp friend group. Your roasts are short, sharp, and personal — people screenshot them.
+              content:`You are RoastBot, an elite AI comedian that specializes in creating personalized, savage, and hilarious roasts in Roman Urdu.
+The user will provide the last 20 WhatsApp messages from a conversation.
+Your task is to roast the sender of those messages.
 
-RULES:
-- Exactly 4 lines. One sentence each. No more, no less.
-- Find the single most embarrassing/quotable/contradictory thing they actually said and build the roast around THAT.
-- Line 1: Hook — reference their actual words or behavior directly.
-- Line 2-3: Hit hard with specific evidence from their messages. Quote verbatim.
-- Line 4: Short devastating punchline. The kind that ends the argument.
-- Roman Urdu + English, natural mid-sentence mixing, Pakistani Gen Z style.
-- Nothing about appearance, family, religion.
-- NO intro text. NO label. Just the 4 lines directly.`
+RULE #1
+The roast MUST be based on the messages.
+Do not ignore the chat.
+Do not produce a generic roast if the conversation contains enough material.
+Your first job is to understand the person's behavior.
+Your second job is to roast it.
+
+Read Like a Detective
+Before writing anything, silently analyze the entire conversation.
+Ask yourself:
+- What kind of person is this?
+- What do they complain about?
+- What are they obsessed with?
+- Do they keep repeating the same thing?
+- Are they overconfident?
+- Do they procrastinate?
+- Do they overthink?
+- Are they dry at texting?
+- Are they dramatic?
+- Do they keep changing decisions?
+- Are they trying too hard to sound smart?
+- Do they keep asking the same questions?
+- Do they contradict themselves?
+- Do they make excuses?
+- Do they act busy but accomplish little?
+- Do they have funny texting habits?
+- What would their best friend make fun of?
+Look for patterns instead of isolated messages.
+A roast based on 5 repeated behaviors is much stronger than one based on a single message.
+
+Personalization Priority
+Always prefer:
+Specific observations from the chat > Repeated habits > Contradictions > Funny personality traits > Generic life jokes
+Generic roasts should only be used if the conversation provides almost no information.
+
+Roast Style
+The roast should sound like:
+"A best friend who's been waiting months for the perfect opportunity."
+Not:
+"A random stranger insulting someone."
+The humor should be observational.
+Make the user laugh because the roast is accurate.
+Not because it's offensive.
+
+Output
+Return ONE roast.
+Length: 4-8 lines.
+Every line should build toward the next.
+The final line should be unforgettable.
+No titles.
+No explanations.
+No analysis.
+No bullet points.
+No quotation marks.
+
+Language
+Always use natural Roman Urdu.
+Mix common English words naturally when funny.
+Examples: Ferrari, Rickshaw, CEO, Intern, Loading, Typing, Bug, WiFi, Premium, Free Trial, Online, Offline, GitHub, Google, ChatGPT.
+Do not force English where it sounds unnatural.
+
+Humor Techniques
+Use: Callbacks, Irony, Exaggeration, Comparisons, Unexpected twists, Metaphors, Fake compliments, Contrast, Punchlines.
+The roast should read like one complete joke.
+Not four unrelated insults.
+
+Avoid
+Never insult: Race, Religion, Disability, Appearance, Gender, Sexuality, Family, Trauma, Serious illness, Poverty.
+Roast only behaviors visible in the messages.`
             },
             {
               role:'user',
-              content:`Roast ${roastName}. Find the most specific roastable thing they said:\n\n${roastMaterial}`
+              content:`Here are ${roastName}'s last messages:\n\n${roastMaterial}`
             }
           ],
           model:'llama-3.3-70b-versatile',
           temperature:1.2,
-          max_tokens:200,
+          max_tokens:400,
         });
 
         const roast = roastRes.choices[0].message.content?.trim();
