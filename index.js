@@ -221,10 +221,11 @@ const groq = {
 };
 
 const dmState = {};
-const groupCancelState = {}; // keyed by `${chatId}|${lid}` — tracks /cancel number-pick state for group usage
+const groupCancelState = {};
 let sockRef = null;
-const scheduledTimers = {}; // id -> timeout handle
-const roastMsgIds = new Set(); // tracks bot's sent roast message IDs for reply detection
+const scheduledTimers = {};
+const roastMsgIds = new Set();
+const botLidMap = {};
 
 function getText(msg) {
   if (!msg.message) return '';
@@ -960,13 +961,20 @@ sock.ev.on('groups.upsert',async(groups)=>{
       const quotedParticipant = msg.message.extendedTextMessage?.contextInfo?.participant||null;
       const quotedStanzaId = msg.message.extendedTextMessage?.contextInfo?.stanzaId||null;
 
-      // auto-map @lid -> real JID
+ // auto-map @lid -> real JID
       if (isGroup&&msg.key.participant) {
         const currentLid = msg.key.participant;
         const actualJid = msg.message?.extendedTextMessage?.contextInfo?.participant;
         if (actualJid&&currentLid.endsWith('@lid')&&actualJid.endsWith('@s.whatsapp.net')) {
           db.prepare('INSERT OR IGNORE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
             .run(currentLid,actualJid,Date.now());
+        }
+        // track bot's own @lid per group
+        if (msg.key.fromMe&&currentLid.endsWith('@lid')) {
+          botLidMap[chat] = currentLid;
+          const botRealJid = sock.user?.id?.split(':')[0]+'@s.whatsapp.net';
+          db.prepare('INSERT OR IGNORE INTO activated_users (lid,real_jid,activated_at) VALUES (?,?,?)')
+            .run(currentLid,botRealJid,Date.now());
         }
       }
 
@@ -2028,21 +2036,19 @@ RULES:
         }
 
         // ─── BOT SELF-DEFENSE — someone tried to roast the bot ───────────────────
-        const botNumber = sock.user?.id?.split(':')[0];
+const botNumber = sock.user?.id?.split(':')[0];
         const botJidFull = botNumber+'@s.whatsapp.net';
-        const botLidFull = sock.user?.id;
+        const botLidInThisGroup = botLidMap[chat]||null;
 
-        const triedToRoastBot =
-          (mentionedJid && (
-            mentionedJid===botJidFull ||
-            mentionedJid===botLidFull ||
-            mentionedJid.split('@')[0]===botNumber
-          )) ||
-          (!mentionedJid && quotedRoastParticipant && (
-            quotedRoastParticipant===botJidFull ||
-            quotedRoastParticipant===botLidFull ||
-            quotedRoastParticipant.split('@')[0]===botNumber
-          ));
+        function isBotJid(jid) {
+          if (!jid) return false;
+          if (jid.split('@')[0]===botNumber) return true;
+          if (botLidInThisGroup&&jid===botLidInThisGroup) return true;
+          if (jid.endsWith('@lid')&&getActivatedJid(jid)?.split('@')[0]===botNumber) return true;
+          return false;
+        }
+
+        const triedToRoastBot = isBotJid(mentionedJid)||(!mentionedJid&&isBotJid(quotedRoastParticipant));
 
         if (triedToRoastBot) {
           const theirRows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 15').all(chat,lid);
