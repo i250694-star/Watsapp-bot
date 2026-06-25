@@ -224,6 +224,7 @@ const dmState = {};
 const groupCancelState = {}; // keyed by `${chatId}|${lid}` — tracks /cancel number-pick state for group usage
 let sockRef = null;
 const scheduledTimers = {}; // id -> timeout handle
+const roastMsgIds = new Set(); // tracks bot's sent roast message IDs for reply detection
 
 function getText(msg) {
   if (!msg.message) return '';
@@ -1977,29 +1978,102 @@ RULES:
         return;
       }
 
-      // /roast
+// /roast
       if (cmd==='/roast') {
         if (!isGroup) {
           await sock.sendMessage(chat,{ text:'⚠️ /roast only works in group chats.' });
           return;
         }
+
         const quotedRoastMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
         const quotedRoastParticipant = msg.message.extendedTextMessage?.contextInfo?.participant||null;
         const quotedRoastText = quotedRoastMsg
           ? (quotedRoastMsg.conversation||quotedRoastMsg.extendedTextMessage?.text||null)
           : null;
 
+        // ─── SMART BOT SELF-DEFENSE DETECTION ────────────────────────────────────
+        const botNumber = sock.user?.id?.split(':')[0];
+        const botJidFull = botNumber+'@s.whatsapp.net';
+        const botLidFull = sock.user?.id;
+
+        const triedToRoastBot =
+          (mentionedJid && (
+            mentionedJid===botJidFull ||
+            mentionedJid===botLidFull ||
+            mentionedJid.split('@')[0]===botNumber
+          )) ||
+          (!mentionedJid && quotedRoastParticipant && (
+            quotedRoastParticipant===botJidFull ||
+            quotedRoastParticipant===botLidFull ||
+            quotedRoastParticipant.split('@')[0]===botNumber
+          ));
+
+        if (triedToRoastBot) {
+          const theirRows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 25')
+            .all(chat, lid);
+          theirRows.reverse();
+          const theirMaterial = theirRows.length>0
+            ? theirRows.map(r=>r.text).join('\n')
+            : null;
+
+          const counterRes = await groq.chat.completions.create({
+            messages:[
+              {
+                role:'system',
+                content:`You are Jay11, a WhatsApp bot that just got challenged by a human who clearly has no idea what they just started. Your job is to make them regret opening their mouth in front of the entire group.
+
+WRITE EXACTLY 6 LINES. Each line is one sentence. This is non-negotiable.
+
+Line 1: Hit them with the most creative, unexpected reaction to the audacity of what they just did. Do NOT say it generically — make it feel like a uniquely personal slap. Something that makes the group go "ohhhh." Mock their confidence, their delusion, the specific embarrassment of this moment for them.
+
+Lines 2-4: ${theirMaterial
+  ? `Dig into their actual messages below. Find 2-3 different specific things they said — weird phrases, dumb opinions stated confidently, contradictions, cringe moments, weak arguments. Hit each one in a separate line. Quote their actual words. Make it feel like you have been waiting to use this against them.`
+  : `You have zero chat history on them. Destroy them for being so irrelevant and silent that a bot has nothing to say about them — they barely exist in this group.`}
+
+Line 5: Connect everything into a pattern. Show them — and the whole group — exactly what kind of person their own words reveal them to be.
+
+Line 6: One final line. Short. Quiet. Devastating. The kind that makes everyone go silent for a second before they start laughing.
+
+ABSOLUTE RULES:
+- 6 lines. One sentence each. No exceptions.
+- Every line must reference something REAL from their messages or the situation. No vague filler.
+- The goal is to make them feel genuinely embarrassed in front of their group, not just mildly teased.
+- Roman Urdu + English, Pakistani Gen Z style. Mid-sentence language mixing is fine.
+- Nothing about appearance, family, religion.
+- Output ONLY the 6 lines. Zero intro. Zero explanation. Just the roast.`
+              },
+              {
+                role:'user',
+                content: theirMaterial
+                  ? `${senderName} just tried to roast me. Use their own words to bury them:\n\n${theirMaterial}`
+                  : `${senderName} just tried to roast me but has said nothing in this group. Destroy them for that.`
+              }
+            ],
+            model:'llama-3.3-70b-versatile',
+            temperature: 1.4,
+            max_tokens: 400,
+          });
+
+          const counterRoast = counterRes.choices[0].message.content;
+          if (!counterRoast||!counterRoast.trim()) {
+            await sock.sendMessage(chat,{ text:`😂 ${senderName} bhai serious ho? Bot ko roast karne aaya?`, mentions:[lid] });
+            return;
+          }
+          const counterSent = await sock.sendMessage(chat,{ text:`🤖🔥 *Galti ho gayi:*\n\n${counterRoast}`, mentions:[lid] });
+          if (counterSent?.key?.id) roastMsgIds.add(counterSent.key.id);
+          return;
+        }
+
+        // ─── NORMAL ROAST FLOW ────────────────────────────────────────────────────
         let roastName = null;
         let roastMaterial = null;
         let roastMentions = [];
 
         if (mentionedJid) {
-          // @person mention always takes priority — even if this command was ALSO sent as a reply,
-          // the reply target is ignored when an explicit @mention is present.
           const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20')
             .all(chat,mentionedJid);
           if (!rows||rows.length===0) {
-            await sock.sendMessage(chat,{ text:"ℹ️ This person hasn't said enough for me to roast them yet 😂" });
+            await sock.sendMessage(chat,{ text:"ℹ️ This nigga hasn't said enough for me to roast them yet 😂" });
             return;
           }
           rows.reverse();
@@ -2023,27 +2097,34 @@ RULES:
           messages:[
             {
               role:'system',
-              content:`You are the savage, ruthless roast master in a Pakistani WhatsApp friend group — think of the friend who always has the best comeback and isn't afraid to go personal.
+              content:`You are the most feared roaster in a Pakistani WhatsApp friend group. People beg you not to roast them. Your roasts are legendary because you find what someone actually said and use it to take them completely apart. You never do generic — you go for the specific thing that makes them want to leave the group.
 
-YOUR TASK: Read their actual messages below and pick out something SPECIFIC and embarrassing/funny — a weird phrase, something contradictory, something cringe, a repeated habit, bad grammar, a weak argument, anything quotable. Build the entire roast around that ONE specific thing.
+STEP 1 — HUNT: Read every message carefully. Find the single most roastable thing: a phrase that exposed them, a confident opinion that was actually dumb, two messages that contradict each other, something cringe they repeated, a word they consistently misspelled, a weak argument they made — something real and quotable that they actually said.
 
-LANGUAGE: Write in natural Roman Urdu + English exactly like Pakistani Gen-Z text on WhatsApp. Mix mid-sentence naturally.
+STEP 2 — DESTROY in exactly 6 lines:
+Line 1: Opener that directly addresses ${roastName} and hints at what is coming — build tension, make the group lean in.
+Line 2: Quote their ACTUAL words verbatim in quotation marks. Let the group see exactly what you found.
+Line 3: First strike — hit the specific thing hard. Connect it to what it reveals about them.
+Line 4: Second strike — find a different angle from their messages, fresh evidence, new wound.
+Line 5: Pull back and show the full picture — what does ALL of this say about them as a person? Make it land like a verdict.
+Line 6: Punchline. One sentence. So short and precise that it echoes. The kind people screenshot.
 
-STRUCTURE:
-- Start with their name + sarcastic opener: "Arre ${roastName}," / "${roastName} bhai," / "Wah ${roastName},"
-- Quote or directly reference their ACTUAL words
-- Make fun of it specifically
-- 3-5 short punchy lines
-- End with a savage one-liner punchline
-- Every line must be EASY to understand instantly
-
-TONE: Savage but playful — not genuinely cruel, not about appearance/family/religion.
-
-AVOID: vague references, overly poetic language, switching whole sentences between languages, unclear mockery`
+ABSOLUTE RULES:
+- EXACTLY 6 lines. One sentence per line. No merging. No splitting.
+- Every single line must be tied to real evidence from what they actually said. No filler. No vague insults.
+- The goal is genuine embarrassment — they should feel it, not just laugh it off.
+- Roman Urdu + English, Pakistani Gen Z style. Natural mid-sentence mixing.
+- Nothing about appearance, family, or religion.
+- Output ONLY the 6 lines. No label. No explanation. Just the lines.`
             },
-            { role:'user', content:`Roast "${roastName}" using their actual words below. Pick the most roastable specific thing:\n\n${roastMaterial}` }
+            {
+              role:'user',
+              content:`Roast ${roastName} using their actual messages. Find the most specific, most roastable thing they said and use it to take them apart:\n\n${roastMaterial}`
+            }
           ],
           model:'llama-3.3-70b-versatile',
+          temperature: 1.4,
+          max_tokens: 400,
         });
 
         const roast = roastRes.choices[0].message.content;
@@ -2051,10 +2132,10 @@ AVOID: vague references, overly poetic language, switching whole sentences betwe
           await sock.sendMessage(chat,{ text:'⚠️ Could not generate roast. Please try again.' });
           return;
         }
-        await sock.sendMessage(chat,{ text:`🔥 *Roast incoming:*\n\n${roast}`, mentions:roastMentions });
+        const roastSent = await sock.sendMessage(chat,{ text:`🔥 *Roast incoming:*\n\n${roast}`, mentions:roastMentions });
+        if (roastSent?.key?.id) roastMsgIds.add(roastSent.key.id);
         return;
       }
-
       // /summarize
       if (cmd==='/summarize') {
 
