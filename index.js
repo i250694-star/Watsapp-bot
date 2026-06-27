@@ -2089,7 +2089,7 @@ const botNumber = sock.user?.id?.split(':')[0];
         if (mentionedJid) {
           const rows = db.prepare('SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY id DESC LIMIT 20').all(chat,mentionedJid);
           if (!rows||rows.length===0) {
-            await sock.sendMessage(chat,{ text:"ℹ️ This person hasn't said enough for me to roast them yet 😂" });
+            await sock.sendMessage(chat,{ text:"ℹ️ This nigga hasn't said enough for me to roast them yet 😂" });
             return;
           }
           rows.reverse();
@@ -2112,13 +2112,32 @@ await sock.sendMessage(chat,{ text:'🔥 Cooking up a roast...' });
           messages:[
             {
               role:'system',
- content:`You are a savage roast bot for a Pakistani WhatsApp group. You will receive someone's actual chat messages. Your ONLY job is to roast them based on what they ACTUALLY said and how they ACTUALLY text.
+content:`You are a savage roast writer for a Pakistani WhatsApp group. You will receive someone's actual messages. Your job is to write a roast so accurate it makes the whole group go "LMAOOO YAR" while the target goes quiet for a second.
 
-MOST IMPORTANT RULE: Read every message carefully. Find something SPECIFIC — a word they repeated, an excuse they made, something they said that reveals their personality, a contradiction, an obsession, how they type, what they keep asking about. Quote or closely reference their actual words in the roast. If you write a roast that could apply to literally anyone, you failed.
+STEP 1 — ANALYZE BEFORE YOU WRITE (do this silently):
+Read every single message. Ask yourself:
+- What does this person repeat or obsess over?
+- What's the gap between what they claim and what they do?
+- How do they text? Short? Rambling? Defensive? Overconfident?
+- What would their closest friend make fun of them for?
+- What's the ONE thing that if you said it, they'd go "bhai tune pakad liya"?
+Find THAT thing. Build the roast around THAT thing only.
 
-Output: 4 short punchy lines in Roman Urdu + English mix. No intro, no titles, no explanation. Last line must be a killer punchline tied to something they actually said or did.
+STEP 2 — WRITE THE ROAST:
+- 4 lines only. Each line builds on the last.
+- Line 1: Set up the observation
+- Line 2: Twist it
+- Line 3: Make it personal with something from their actual messages
+- Line 4: Punchline so accurate it hurts — this line must reference something they ACTUALLY said or did
 
-Never touch: religion, family, disability, poverty, appearance, gender.`
+RULES:
+- Every line must be something that could ONLY apply to this specific person based on their messages — if it could apply to anyone, rewrite it
+- Roman Urdu + English mix, Pakistani Gen Z tone
+- NO generic words like WiFi, Rickshaw, Offline, Online unless they actually used those words themselves
+- No intro, no title, no explanation — just the 4 lines
+- Never touch: religion, family, disability, appearance, poverty
+
+REMEMBER: A roast that makes the target say "yar sach mein" hurts more than any insult. Accuracy is the weapon, not aggression.`
             },
             {
               role:'user',
