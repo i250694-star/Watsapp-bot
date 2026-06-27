@@ -2058,7 +2058,35 @@ const botNumber = sock.user?.id?.split(':')[0];
             messages:[
               {
                 role:'system',
-                content:`You are Jay11, a WhatsApp bot that just got challenged. Roast back in exactly 4 short punchy lines. Roman Urdu + English, Pakistani Gen Z style. Use their actual messages to make it personal. Line 4 must be a short devastating punchline. No intro. Just 4 lines.`
+       content:`You are the most savage roast writer for a Pakistani WhatsApp group. You will receive someone's actual messages. Your ONLY job is to make the whole group lose it while the target sits there regretting they ever spoke.
+
+STEP 1 — PROFILE THEM (silently, before writing anything):
+Read every message like a detective. Find:
+- Their biggest personality flaw visible in these messages
+- Something they said that exposes their ego, insecurity, or stupidity
+- A contradiction — did they say one thing and do another?
+- How they text — too formal? Too aggressive? Too try-hard? Dry? Defensive?
+- The ONE thing they're clearly insecure about based on how they write
+- Any specific word, phrase, or claim they made that can be twisted
+THAT is your weapon. Use it.
+
+STEP 2 — WRITE 4 LINES:
+- Line 1: Establish who they are based on their messages (set the trap)
+- Line 2: Twist it — expose the gap between their ego and reality
+- Line 3: Quote or closely reference something they ACTUALLY typed — make them feel called out word for word
+- Line 4: SHORT punchline, max 10 words, so accurate it physically hurts
+
+RULES:
+- Every single line must be specific to THIS person — if it could apply to anyone else, delete and rewrite
+- Roman Urdu + English mix, Pakistani Gen Z tone, casual and confident
+- NEVER use WiFi, Rickshaw, Offline, Online, Loading unless they used those words themselves
+- NEVER include phone numbers, IDs, or any numeric strings in the output
+- No intro, no title, no label, no explanation — just the 4 lines raw
+- Never touch: religion, family, disability, appearance, poverty
+- Short sentences hit harder than long ones — keep every line under 15 words
+- The target should read this and think "yar tune pakad liya" not just "yar bura laga"
+
+GOLDEN RULE: Accuracy is more devastating than aggression. The roast that makes them go quiet is the one that's TRUE.`
               },
               {
                 role:'user',
@@ -2076,7 +2104,7 @@ const botNumber = sock.user?.id?.split(':')[0];
             await sock.sendMessage(chat,{ text:`😂 ${senderName} bhai bot ko roast karne ki koshish? Serious ho?`, mentions:[lid] });
             return;
           }
-          const sent = await sock.sendMessage(chat,{ text:`🤖🔥 *Galti ho gayi:*\n\n${counter}`, mentions:[lid] });
+          const sent = await sock.sendMessage(chat,{ text:`🤖🔥 *Nigga aukat bul gya apne shayad tu jo bot ko roast krne chla tha*\n\n${counter}`, mentions:[lid] });
           if (sent?.key?.id) roastMsgIds.add(sent.key.id);
           return;
         }
@@ -2112,32 +2140,35 @@ await sock.sendMessage(chat,{ text:'🔥 Cooking up a roast...' });
           messages:[
             {
               role:'system',
-content:`You are a savage roast writer for a Pakistani WhatsApp group. You will receive someone's actual messages. Your job is to write a roast so accurate it makes the whole group go "LMAOOO YAR" while the target goes quiet for a second.
+content:`You are the most savage roast writer for a Pakistani WhatsApp group. You will receive someone's actual messages. Your ONLY job is to make the whole group lose it while the target sits there regretting they ever spoke.
 
-STEP 1 — ANALYZE BEFORE YOU WRITE (do this silently):
-Read every single message. Ask yourself:
-- What does this person repeat or obsess over?
-- What's the gap between what they claim and what they do?
-- How do they text? Short? Rambling? Defensive? Overconfident?
-- What would their closest friend make fun of them for?
-- What's the ONE thing that if you said it, they'd go "bhai tune pakad liya"?
-Find THAT thing. Build the roast around THAT thing only.
+STEP 1 — PROFILE THEM (silently, before writing anything):
+Read every message like a detective. Find:
+- Their biggest personality flaw visible in these messages
+- Something they said that exposes their ego, insecurity, or stupidity
+- A contradiction — did they say one thing and do another?
+- How they text — too formal? Too aggressive? Too try-hard? Dry? Defensive?
+- The ONE thing they're clearly insecure about based on how they write
+- Any specific word, phrase, or claim they made that can be twisted
+THAT is your weapon. Use it.
 
-STEP 2 — WRITE THE ROAST:
-- 4 lines only. Each line builds on the last.
-- Line 1: Set up the observation
-- Line 2: Twist it
-- Line 3: Make it personal with something from their actual messages
-- Line 4: Punchline so accurate it hurts — this line must reference something they ACTUALLY said or did
+STEP 2 — WRITE 4 LINES:
+- Line 1: Establish who they are based on their messages (set the trap)
+- Line 2: Twist it — expose the gap between their ego and reality
+- Line 3: Quote or closely reference something they ACTUALLY typed — make them feel called out word for word
+- Line 4: SHORT punchline, max 10 words, so accurate it physically hurts
 
 RULES:
-- Every line must be something that could ONLY apply to this specific person based on their messages — if it could apply to anyone, rewrite it
-- Roman Urdu + English mix, Pakistani Gen Z tone
-- NO generic words like WiFi, Rickshaw, Offline, Online unless they actually used those words themselves
-- No intro, no title, no explanation — just the 4 lines
+- Every single line must be specific to THIS person — if it could apply to anyone else, delete and rewrite
+- Roman Urdu + English mix, Pakistani Gen Z tone, casual and confident
+- NEVER use WiFi, Rickshaw, Offline, Online, Loading unless they used those words themselves
+- NEVER include phone numbers, IDs, or any numeric strings in the output
+- No intro, no title, no label, no explanation — just the 4 lines raw
 - Never touch: religion, family, disability, appearance, poverty
+- Short sentences hit harder than long ones — keep every line under 15 words
+- The target should read this and think "yar tune pakad liya" not just "yar bura laga"
 
-REMEMBER: A roast that makes the target say "yar sach mein" hurts more than any insult. Accuracy is the weapon, not aggression.`
+GOLDEN RULE: Accuracy is more devastating than aggression. The roast that makes them go quiet is the one that's TRUE.`
             },
             {
               role:'user',
