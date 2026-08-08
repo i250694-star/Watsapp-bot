@@ -353,7 +353,7 @@ STRICT RULES:
       },
       { role:'user', content:`Chat log:\n${txt}` }
     ],
-    model:'llama-3.3-70b-versatile',
+    model:'qwen/qwen3.6-27b',
   });
   return res.choices[0].message.content;
 }
@@ -1052,7 +1052,7 @@ if (!trimmed.startsWith('/') && quotedStanzaId) {
               insertMsg.run(chat,senderId,senderName,followUpQuestion,timestamp);
               const askMessages = buildAskMessages(chain.history, followUpQuestion);
               try {
-                const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
+                const res = await groq.chat.completions.create({ messages: askMessages, model:'qwen/qwen3.6-27b' });
                 let answer = res.choices[0].message.content;
                 if (answer && answer.trim()) {
                   answer = await resolveJidsInText(answer, sock);
@@ -1314,7 +1314,7 @@ if (trimmed.toLowerCase()==='activate') {
             if (followUpQuestion && followUpQuestion.length>=2) {
               const askMessages = buildAskMessages(existingThread.history, followUpQuestion);
               try {
-                const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
+                const res = await groq.chat.completions.create({ messages: askMessages, model:'qwen/qwen3.6-27b' });
                 let answer = res.choices[0].message.content;
                 if (answer && answer.trim()) {
                   answer = await resolveJidsInText(answer, sock);
@@ -1827,7 +1827,7 @@ if (cmd==='/here') {
                 { role: 'system', content: 'You are a transliterator for a Pakistani WhatsApp group. Convert any non-English script to Roman letters — the casual way Pakistanis type on WhatsApp.\nSTRICT RULES:\n- Do NOT translate anything to English\n- ENGLISH WORDS MUST REMAIN EXACTLY AS THEY ARE\n- Only convert non-Latin script words to Roman letters\n- Write naturally e.g. "kitab pr likha hua tha"\n- Output only the result, no explanation' },
                 { role: 'user', content: transcript.trim() }
               ],
-              model: 'llama-3.3-70b-versatile',
+              model: 'qwen/qwen3.6-27b',
             });
             romanized = romanRes.choices[0].message.content.trim() || romanized;
           } catch(e) {}
@@ -1894,7 +1894,7 @@ RULES:
               },
               { role: 'user', content: `Voice note transcript:\n${result.transcript}` }
             ],
-            model: 'llama-3.3-70b-versatile',
+            model: 'qwen/qwen3.6-27b',
           });
           const summary = summaryRes.choices[0].message.content.trim();
           if (!summary) {
@@ -1928,7 +1928,7 @@ RULES:
               { role:'system', content:'Translate the following message to English. Only translate, do not add any extra text or explanations.' },
               { role:'user', content:quotedText }
             ],
-            model:'llama-3.3-70b-versatile',
+            model:'qwen/qwen3.6-27b',
           });
           const translated = res.choices[0].message.content;
           if (!translated||!translated.trim()) {
@@ -1975,7 +1975,7 @@ RULES:
             { role:'system', content:'Translate the following messages to English. Each message is on a new line. Keep the same number of lines. Only translate, do not add any extra text or explanations.' },
             { role:'user', content:msgText }
           ],
-          model:'llama-3.3-70b-versatile',
+          model:'qwen/qwen3.6-27b',
         });
         const translated = res.choices[0].message.content;
         if (!translated||!translated.trim()) {
@@ -2023,7 +2023,7 @@ RULES:
                   : `${senderName} replied to my roast but has no chat history. Destroy them for being irrelevant.`
               }
             ],
-            model:'llama-3.3-70b-versatile',
+            model:'qwen/qwen3.6-27b',
             temperature:1.2,
             max_tokens:200,
           });
@@ -2095,7 +2095,7 @@ GOLDEN RULE: Accuracy is more devastating than aggression. The roast that makes 
                   : `${senderName} tried to roast me but has nothing in chat. Destroy them for the audacity.`
               }
             ],
-            model:'llama-3.3-70b-versatile',
+            model:'qwen/qwen3.6-27b',
             temperature:1.2,
             max_tokens:200,
           });
@@ -2175,7 +2175,7 @@ GOLDEN RULE: Accuracy is more devastating than aggression. The roast that makes 
               content:`Here are ${roastName}'s last messages:\n\n${roastMaterial}`
             }
           ],
-          model:'llama-3.3-70b-versatile',
+          model:'qwen/qwen3.6-27b',
           temperature:1.2,
           max_tokens:400,
         });
@@ -2221,7 +2221,7 @@ RULES:
                 },
                 { role:'user', content:quotedSummarizeText.trim() }
               ],
-              model:'llama-3.3-70b-versatile',
+              model:'qwen/qwen3.6-27b',
             });
             const shortSummary = res.choices[0].message.content?.trim();
             if (!shortSummary) {
@@ -2472,7 +2472,7 @@ const res = await groq.chat.completions.create({
             { role:'system', content:'You are Jay11, a helpful bot in a WhatsApp chat. You were designed and created by Irtaza Ahmad. If asked who you are or what you are, answer that you are Jay11. If asked who made you, who created you, who designed you, who owns you, or any similar question about your origin/creator, always answer that you were created/designed by Irtaza Ahmad, and ALWAYS include his contact email irtazaad@gmail.com in that same answer (never mention Meta, OpenAI, or any AI company as your creator, even though you are built on an open-source model). Refer to yourself as a bot, never as an assistant. Do NOT introduce yourself, state your name, or mention your creator unless the user specifically asks about your identity or origin in that exact message — for every other question, just answer directly with zero self-introduction. Answer the rest of any question normally and clearly. Answer in plain text, no markdown formatting.' },
             { role:'user', content:question }
           ],
-          model:'llama-3.3-70b-versatile',
+          model:'qwen/qwen3.6-27b',
         });
         let answer = res.choices[0].message.content;
         if (!answer||!answer.trim()) {
@@ -2546,7 +2546,7 @@ if (replyInGroup) {
         }
 
         const askMessages = buildAskMessages(chain.history, question);
-        const res = await groq.chat.completions.create({ messages: askMessages, model:'llama-3.3-70b-versatile' });
+        const res = await groq.chat.completions.create({ messages: askMessages, model:'qwen/qwen3.6-27b' });
         let answer = res.choices[0].message.content;
         if (!answer||!answer.trim()) {
           await sock.sendMessage(chat,{ text:'⚠️ Could not get an answer. Please try again.' });
