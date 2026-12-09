@@ -91,7 +91,7 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
   const wishText =
     `🎉 *Happy Birthday Abdur Rehman!* 🎂\n` +
     tagLine +
-    `Thank you for being such a great CR — always helping everyone out, handling class updates with patience, and keeping things running smoothly for all of us. 🙌\n\n` +
+    `You are not just a great CR, you are also an amazing person by heart. Thank you for always helping everyone out, handling class updates with patience, and keeping things running smoothly for all of us. 🙌\n\n` +
     `Wishing you a great year ahead filled with success, good health, and happiness. Have an awesome day! ✨`;
 
   let posterMsg = null;
