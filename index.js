@@ -6,7 +6,6 @@ const Database = require('better-sqlite3');
 const Groq = require('groq-sdk');
 const fs = require('fs');
 const path = require('path');
-const { sendBirthdaySequence, scheduleBirthdayWish } = require('./birthdayWish');
 
 const db = new Database('messages.db');
 db.exec(`
@@ -893,7 +892,6 @@ async function startBot() {
       console.log('Connected to WhatsApp!');
       loadPendingSchedules(sock);
       backfillAllGroupNames(sock);
-      scheduleBirthdayWish(() => sockRef);
     }
   });
 
@@ -1739,53 +1737,6 @@ if (cmd==='/here') {
             `*Per-key usage:*\n${usageLines}\n\n`+
             `${groqStats.switchCount>0 ? '✅ Rotation has triggered at least once — it works!' : 'ℹ️ No rotation yet — still running on the first key.'}`
         });
-        return;
-      }
-
-      // /groupid — silently DMs the sender when used in a group, or lists all participating groups in DM
-      if (cmd === '/groupid') {
-        if (isGroup) {
-          const targetDm = senderRealJid || lid;
-          let subject = 'Unknown Group';
-          try {
-            const meta = await sock.groupMetadata(chat);
-            subject = meta.subject || subject;
-          } catch {}
-          await sock.sendMessage(targetDm, {
-            text: `📌 *Group JID*\nName: ${subject}\nJID: ${chat}`
-          });
-        } else {
-          try {
-            const groups = await sock.groupFetchAllParticipating();
-            const entries = Object.values(groups || {});
-            if (entries.length === 0) {
-              await sock.sendMessage(chat, { text: 'ℹ️ Bot is not in any groups right now.' });
-            } else {
-              const list = entries.map((g, i) => `${i + 1}. *${g.subject || 'Unknown'}*\n   ${g.id}`).join('\n\n');
-              await sock.sendMessage(chat, { text: `📌 *Groups List*\n\n${list}` });
-            }
-          } catch (err) {
-            await sock.sendMessage(chat, { text: '❌ Failed to fetch groups: ' + err.message });
-          }
-        }
-        return;
-      }
-
-      // /testbday — previews the birthday countdown + poster in the current group
-      if (cmd === '/testbday') {
-        if (!isGroup) {
-          await sock.sendMessage(chat, { text: '⚠️ Run /testbday inside your test group.' });
-          return;
-        }
-        try {
-          await sendBirthdaySequence(sock, chat, {
-            isTest: true,
-            overrideFriendJid: mentionedJid || null,
-          });
-        } catch (err) {
-          console.error('/testbday error:', err);
-          await sock.sendMessage(chat, { text: '❌ /testbday failed: ' + err.message });
-        }
         return;
       }
 
