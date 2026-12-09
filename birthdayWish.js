@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 
 // ─── CONFIG ──────────────────────────────────────────────────────────────────
-// 1. Run /groupid in your friends group (owner-only; the bot DMs you the JID)
+// 1. Run /groupid in your friends group (the bot DMs you the JID)
 //    and paste the @g.us JID below before pushing for tonight's 12:00 AM wish.
 const REAL_GROUP_JID = '';
 
@@ -13,8 +13,9 @@ const FRIEND_NUMBER = '';
 // 3. Explicit +05:00 timestamp so Microsoft Azure (UTC) fires at exact local midnight.
 const COUNTDOWN_START_MS = new Date('2026-12-09T23:59:55+05:00').getTime();
 
-// 4. Image to send with the wish (replace birthday.jpg with his real pic later).
+// 4. Media files in the repo root.
 const IMAGE_PATH = path.join(__dirname, 'birthday.jpg');
+const STICKER_PATH = path.join(__dirname, 'popper.webp');
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -29,8 +30,9 @@ function buildFriendJid(friendNumber = FRIEND_NUMBER) {
 }
 
 /**
- * Runs the 5-second live-edited countdown and sends the birthday poster + wish
- * while silently mentioning all group members.
+ * Runs the 5-second live-edited countdown, bursts an animated party-popper
+ * confetti sticker, sends the birthday poster + wish (silently mentioning all
+ * group members), reacts to it, and drops a hype closer.
  */
 async function sendBirthdaySequence(sock, groupJid, options = {}) {
   const { isTest = false, overrideFriendJid = null } = options;
@@ -50,14 +52,31 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
     });
   }
 
-  await sleep(1000);
-
+  // 2. Explosion flash + Boom reveal
+  await sleep(900);
   await sock.sendMessage(groupJid, {
-    text: isTest ? '🎉 *SURPRISE! (TEST)* 🎉' : '🎉 *IT’S 12:00 AM!* 🎉',
+    text: '💥',
     edit: countdownMsg.key,
   });
 
-  // 2. Collect all group members so everyone gets notified silently
+  await sleep(350);
+  await sock.sendMessage(groupJid, {
+    text: isTest
+      ? '🎉🎊💥 *BOOM! SURPRISE!* 💥🎊🎉'
+      : '🎉🎊💥 *BOOM! IT’S 12:00 AM!* 💥🎊🎉',
+    edit: countdownMsg.key,
+  });
+
+  // 3. Animated party-popper confetti burst sticker
+  if (fs.existsSync(STICKER_PATH)) {
+    await sock.sendMessage(groupJid, {
+      sticker: fs.readFileSync(STICKER_PATH),
+    });
+  }
+
+  await sleep(700);
+
+  // 4. Collect all group members so everyone gets notified silently
   let mentions = friendJid ? [friendJid] : [];
   try {
     const meta = await sock.groupMetadata(groupJid);
@@ -67,7 +86,7 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
     console.warn('[Birthday] Could not fetch group metadata:', err.message);
   }
 
-  // 3. Build the birthday message
+  // 5. Send the birthday poster + personalized message
   const tagLine = friendTagNumber ? `@${friendTagNumber}\n\n` : '\n';
   const wishText =
     `👑🔥 *HAPPY BIRTHDAY ABDUR REHMAN!* 🔥👑\n` +
@@ -76,18 +95,32 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
     `Wishing you a year full of big wins, good health, peace of mind, and non-stop success. ` +
     `Glad to have you in the squad, brother — have an unforgettable day! 🎂✨`;
 
+  let posterMsg = null;
   if (fs.existsSync(IMAGE_PATH)) {
-    await sock.sendMessage(groupJid, {
+    posterMsg = await sock.sendMessage(groupJid, {
       image: fs.readFileSync(IMAGE_PATH),
       caption: wishText,
       mentions,
     });
   } else {
-    await sock.sendMessage(groupJid, {
+    posterMsg = await sock.sendMessage(groupJid, {
       text: wishText,
       mentions,
     });
   }
+
+  // 6. Bot reacts to the poster + drops a hype closer
+  if (posterMsg?.key) {
+    await sleep(500);
+    await sock.sendMessage(groupJid, {
+      react: { text: '🥳', key: posterMsg.key },
+    });
+  }
+
+  await sleep(500);
+  await sock.sendMessage(groupJid, {
+    text: '🎊🥳 *Drop your wishes for the birthday boy below!* 👇🔥',
+  });
 }
 
 /**
