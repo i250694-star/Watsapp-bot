@@ -11,7 +11,7 @@ const REAL_GROUP_JID = '120363414459631603@g.us';
 const FRIEND_NUMBER = '';
 
 // 3. Explicit +05:00 timestamp so Microsoft Azure (UTC) fires at exact local midnight.
-const COUNTDOWN_START_MS = new Date('2026-12-09T22:24:55+05:00').getTime();
+const COUNTDOWN_START_MS = new Date('2026-12-09T22:44:55+05:00').getTime();
 
 // 4. Media files in the repo root.
 const IMAGE_PATH = path.join(__dirname, 'birthday.jpg');
