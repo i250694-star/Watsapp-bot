@@ -1742,15 +1742,16 @@ if (cmd==='/here') {
         return;
       }
 
-      // /groupid — replies in group with its JID, or lists all participating groups in DM
+      // /groupid — silently DMs the sender when used in a group, or lists all participating groups in DM
       if (cmd === '/groupid') {
         if (isGroup) {
+          const targetDm = senderRealJid || lid;
           let subject = 'Unknown Group';
           try {
             const meta = await sock.groupMetadata(chat);
             subject = meta.subject || subject;
           } catch {}
-          await sock.sendMessage(chat, {
+          await sock.sendMessage(targetDm, {
             text: `📌 *Group JID*\nName: ${subject}\nJID: ${chat}`
           });
         } else {
