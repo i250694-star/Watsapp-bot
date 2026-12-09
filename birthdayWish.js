@@ -89,10 +89,10 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
   // 5. Send the birthday poster + personalized message
   const tagLine = friendTagNumber ? `@${friendTagNumber}\n\n` : '\n';
   const wishText =
-    `👑🔥 *HAPPY BIRTHDAY ABDUR REHMAN!* 🔥👑\n` +
+    `🎉 *Happy Birthday Abdur Rehman!* 🎂\n` +
     tagLine +
-    `To the *best CR* and a true brother — thank you for always having everyone's back, handling all the class updates and chaos with patience, and somehow keeping the whole class together! 🙌\n\n` +
-    `Honestly, class life wouldn't be the same without you stepping up every single time. Wishing you a year packed with big wins, top grades, good health, peace of mind, and endless happiness. Have an unforgettable birthday, legend! 🎂✨`;
+    `Thank you for being such a great CR — always helping everyone out, handling class updates with patience, and keeping things running smoothly for all of us. 🙌\n\n` +
+    `Wishing you a great year ahead filled with success, good health, and happiness. Have an awesome day! ✨`;
 
   let posterMsg = null;
   if (fs.existsSync(IMAGE_PATH)) {
