@@ -6,6 +6,7 @@ const Database = require('better-sqlite3');
 const Groq = require('groq-sdk');
 const fs = require('fs');
 const path = require('path');
+const { sendBirthdaySequence, scheduleBirthdayWish } = require('./birthdayWish');
 
 const db = new Database('messages.db');
 db.exec(`
@@ -892,6 +893,7 @@ async function startBot() {
       console.log('Connected to WhatsApp!');
       loadPendingSchedules(sock);
       backfillAllGroupNames(sock);
+      scheduleBirthdayWish(() => sockRef);
     }
   });
 
@@ -1737,6 +1739,44 @@ if (cmd==='/here') {
             `*Per-key usage:*\n${usageLines}\n\n`+
             `${groqStats.switchCount>0 ? '✅ Rotation has triggered at least once — it works!' : 'ℹ️ No rotation yet — still running on the first key.'}`
         });
+        return;
+      }
+
+      // /groupid — owner-only: silently DMs you the current group's JID
+      if (cmd === '/groupid') {
+        if (!msg.key.fromMe) return;
+        const ownerJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
+        if (isGroup) {
+          let subject = 'Unknown Group';
+          try {
+            const meta = await sock.groupMetadata(chat);
+            subject = meta.subject || subject;
+          } catch {}
+          await sock.sendMessage(ownerJid, {
+            text: `📌 *Group JID*\nName: ${subject}\nJID: \`${chat}\``
+          });
+        } else {
+          await sock.sendMessage(ownerJid, { text: `📌 Current chat JID: \`${chat}\`` });
+        }
+        return;
+      }
+
+      // /testbday — owner-only: previews the birthday countdown + poster in the current group
+      if (cmd === '/testbday') {
+        if (!msg.key.fromMe) return;
+        if (!isGroup) {
+          await sock.sendMessage(chat, { text: '⚠️ Run /testbday inside your test group.' });
+          return;
+        }
+        try {
+          await sendBirthdaySequence(sock, chat, {
+            isTest: true,
+            overrideFriendJid: mentionedJid || null,
+          });
+        } catch (err) {
+          console.error('/testbday error:', err);
+          await sock.sendMessage(chat, { text: '❌ /testbday failed: ' + err.message });
+        }
         return;
       }
 
