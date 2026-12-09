@@ -1742,28 +1742,26 @@ if (cmd==='/here') {
         return;
       }
 
-      // /groupid — owner-only: silently DMs you the current group's JID
+      // /groupid — DMs the sender the current group's JID
       if (cmd === '/groupid') {
-        if (!msg.key.fromMe) return;
-        const ownerJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
+        const targetDm = senderRealJid || lid;
         if (isGroup) {
           let subject = 'Unknown Group';
           try {
             const meta = await sock.groupMetadata(chat);
             subject = meta.subject || subject;
           } catch {}
-          await sock.sendMessage(ownerJid, {
+          await sock.sendMessage(targetDm, {
             text: `📌 *Group JID*\nName: ${subject}\nJID: \`${chat}\``
           });
         } else {
-          await sock.sendMessage(ownerJid, { text: `📌 Current chat JID: \`${chat}\`` });
+          await sock.sendMessage(targetDm, { text: `📌 Current chat JID: \`${chat}\`` });
         }
         return;
       }
 
-      // /testbday — owner-only: previews the birthday countdown + poster in the current group
+      // /testbday — previews the birthday countdown + poster in the current group
       if (cmd === '/testbday') {
-        if (!msg.key.fromMe) return;
         if (!isGroup) {
           await sock.sendMessage(chat, { text: '⚠️ Run /testbday inside your test group.' });
           return;
