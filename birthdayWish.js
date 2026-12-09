@@ -109,18 +109,13 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
     });
   }
 
-  // 6. Bot reacts to the poster + drops a hype closer
+  // 6. Bot reacts to the poster
   if (posterMsg?.key) {
     await sleep(500);
     await sock.sendMessage(groupJid, {
       react: { text: '🥳', key: posterMsg.key },
     });
   }
-
-  await sleep(500);
-  await sock.sendMessage(groupJid, {
-    text: '🎊🥳 *Drop your wishes for the birthday boy below!* 👇🔥',
-  });
 }
 
 /**
