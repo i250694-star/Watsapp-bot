@@ -4,14 +4,14 @@ const path = require('path');
 // ─── CONFIG ──────────────────────────────────────────────────────────────────
 // 1. Run /groupid in your friends group (the bot DMs you the JID)
 //    and paste the @g.us JID below before pushing for tonight's 12:00 AM wish.
-const REAL_GROUP_JID = '';
+const REAL_GROUP_JID = '120363414459631603@g.us';
 
 // 2. Abdur Rehman's WhatsApp number (country code + number, no '+' or spaces),
 //    e.g. '923001234567'. Leave empty if you don't want to tag a specific number yet.
 const FRIEND_NUMBER = '';
 
 // 3. Explicit +05:00 timestamp so Microsoft Azure (UTC) fires at exact local midnight.
-const COUNTDOWN_START_MS = new Date('2026-12-09T23:59:55+05:00').getTime();
+const COUNTDOWN_START_MS = new Date('2026-12-09T22:24:55+05:00').getTime();
 
 // 4. Media files in the repo root.
 const IMAGE_PATH = path.join(__dirname, 'birthday.jpg');
