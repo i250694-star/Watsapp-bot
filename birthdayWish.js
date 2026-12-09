@@ -91,9 +91,8 @@ async function sendBirthdaySequence(sock, groupJid, options = {}) {
   const wishText =
     `👑🔥 *HAPPY BIRTHDAY ABDUR REHMAN!* 🔥👑\n` +
     tagLine +
-    `Another year older, still the same legend. 🙌\n` +
-    `Wishing you a year full of big wins, good health, peace of mind, and non-stop success. ` +
-    `Glad to have you in the squad, brother — have an unforgettable day! 🎂✨`;
+    `To the *best CR* and a true brother — thank you for always having everyone's back, handling all the class updates and chaos with patience, and somehow keeping the whole class together! 🙌\n\n` +
+    `Honestly, class life wouldn't be the same without you stepping up every single time. Wishing you a year packed with big wins, top grades, good health, peace of mind, and endless happiness. Have an unforgettable birthday, legend! 🎂✨`;
 
   let posterMsg = null;
   if (fs.existsSync(IMAGE_PATH)) {
